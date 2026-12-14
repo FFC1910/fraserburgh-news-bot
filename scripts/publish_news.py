@@ -19,19 +19,40 @@ GRAPH_API_VERSION = "v21.0"
 GRAPH_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 
 
+def to_unicode_bold(text: str) -> str:
+    """Convert ASCII letters and digits to Unicode Mathematical Sans-Serif Bold."""
+    converted: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if 0x41 <= code <= 0x5A:  # A-Z
+            converted.append(chr(0x1D5D4 + (code - 0x41)))
+        elif 0x61 <= code <= 0x7A:  # a-z
+            converted.append(chr(0x1D5EE + (code - 0x61)))
+        elif 0x30 <= code <= 0x39:  # 0-9
+            converted.append(chr(0x1D7EC + (code - 0x30)))
+        else:
+            converted.append(ch)
+    return "".join(converted)
+
+
 def build_caption(article: NewsArticle) -> str:
-    """Headline + first sentence from the news item, with zero hashtags and no link in body."""
+    """Format caption with plain headline, bold headline + first sentence, and first-comment note."""
     headline = re.sub(r"\s+", " ", (article.headline or "")).strip()
     first_sentence = re.sub(r"\s+", " ", (article.summary or "")).strip()
 
+    # Strip any accidental URLs or hashtags from the body text
     first_sentence = re.sub(r"https?://\S+", "", first_sentence).strip()
     first_sentence = re.sub(r"#\S+", "", first_sentence).strip()
     first_sentence = re.sub(r"\s+", " ", first_sentence).strip()
 
-    if first_sentence and first_sentence.lower() != headline.lower():
-        return f"{headline}\n\n{first_sentence}".strip()
+    bold_headline = to_unicode_bold(headline)
 
-    return headline.strip()
+    if first_sentence and first_sentence.lower() != headline.lower():
+        lead_line = f"{bold_headline} {first_sentence}".strip()
+    else:
+        lead_line = bold_headline
+
+    return f"{headline}\n{lead_line}\nLink to news item in first comment".strip()
 
 
 def upload_to_r2(local_path: Path, object_key: str) -> str:
