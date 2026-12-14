@@ -249,8 +249,11 @@ def get_new_articles(
     limit: int = 10,
     cutoff: date = MIN_PUBLISH_DATE,
     article_url_override: str | None = None,
+    ignore_state: bool = False,
 ) -> list[NewsArticle]:
-    known_ids, known_urls = load_posted_state(state_path)
+    known_ids, known_urls = (
+        (set(), set()) if ignore_state else load_posted_state(state_path)
+    )
 
     if article_url_override and article_url_override.strip():
         override_url = article_url_override.strip().rstrip("/")
@@ -274,7 +277,7 @@ def get_new_articles(
         seen_batch.add(norm_url)
         seen_batch.add(art_id)
 
-        if art_id in known_ids or norm_url in known_urls:
+        if not ignore_state and (art_id in known_ids or norm_url in known_urls):
             continue
 
         try:
@@ -287,7 +290,9 @@ def get_new_articles(
             continue
 
         article = parse_article(final_url, html=article_html)
-        if article.article_id in known_ids or article.url.rstrip("/") in known_urls:
+        if not ignore_state and (
+            article.article_id in known_ids or article.url.rstrip("/") in known_urls
+        ):
             continue
 
         new_articles.append(article)
