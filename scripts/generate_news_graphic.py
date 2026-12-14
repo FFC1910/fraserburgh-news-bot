@@ -32,7 +32,7 @@ HEADLINE_PILL_COLOR = (12, 12, 14, 215)
 HEADLINE_COLOR = (255, 255, 255)
 CREST_GLOW_COLOR = (255, 255, 255, 70)
 
-CUTOUT_ZOOM = 1.4
+CUTOUT_ZOOM = 1.25
 
 HEADERS = {
     "User-Agent": (
@@ -122,9 +122,9 @@ def _render_photo_card(
     )
 
     trimmed = _trim_transparent_margins(img)
-    pad_x = 18
+    pad_x = 28
     pad_top = 24
-    pad_bottom = 0
+    pad_bottom = 6
     avail_w = max(1, target_w - pad_x * 2)
     avail_h = max(1, target_h - pad_top - pad_bottom)
 
@@ -139,7 +139,7 @@ def _render_photo_card(
         y_pos = pad_top + (avail_h - new_h) // 2
     else:
         overflow_y = new_h - avail_h
-        y_pos = pad_top - int(round(overflow_y * 0.12))
+        y_pos = pad_top - int(round(overflow_y * 0.1))
 
     inner_box = (pad_x, pad_top, target_w - pad_x, target_h - pad_bottom)
     inner_w = inner_box[2] - inner_box[0]
@@ -343,7 +343,7 @@ def generate_news_graphic(
 
 
 if __name__ == "__main__":
-    sample_headline = os.getenv("TEST_HEADLINE", "FIVE HUNDRED FOR FIG")
+    sample_headline = os.getenv("TEST_HEADLINE", "DEBUT FOR AARON FRASER")
     sample_image = os.getenv("TEST_IMAGE_URL") or None
     out = generate_news_graphic(sample_headline, image_url=sample_image)
     print(f"Generated graphic: {out}")
