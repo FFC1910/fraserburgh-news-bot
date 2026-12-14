@@ -1,278 +1,322 @@
 from __future__ import annotations
 
-import json
+import io
 import os
 import re
-import time
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
-import boto3
 import requests
-from botocore.client import Config
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from fetch_news import NewsArticle, STATE_FILE, get_new_articles
-from generate_news_graphic import OUTPUT_DIR, generate_news_graphic
+CANVAS_SIZE = (1080, 1350)
+FRAME_PATH = Path("assets/news_frame.png")
+FONT_PATH = Path("assets/Montserrat-ExtraBold.ttf")
+OUTPUT_DIR = Path("output")
 
-GRAPH_API_VERSION = "v21.0"
-GRAPH_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+# Portrait frame placed cleanly below CLUB NEWS and above the headline
+PHOTO_BOX = (230, 435, 850, 975)  # 620 x 540 (portrait)
+PHOTO_BORDER_WIDTH = 4
+PHOTO_RADIUS = 16
 
+# Wide single-line-first headline zone below the portrait frame
+HEADLINE_BOX = (40, 1000, 1040, 1175)  # 1000 x 175
+HEADLINE_MAX_LINES = 2
+HEADLINE_MAX_FONT = 64
+HEADLINE_SINGLE_LINE_MIN_FONT = 38
+HEADLINE_MIN_FONT = 32
 
-def to_unicode_bold(text: str) -> str:
-    """Convert ASCII letters and digits to Unicode Mathematical Sans-Serif Bold."""
-    converted: list[str] = []
-    for ch in text:
-        code = ord(ch)
-        if 0x41 <= code <= 0x5A:  # A-Z
-            converted.append(chr(0x1D5D4 + (code - 0x41)))
-        elif 0x61 <= code <= 0x7A:  # a-z
-            converted.append(chr(0x1D5EE + (code - 0x61)))
-        elif 0x30 <= code <= 0x39:  # 0-9
-            converted.append(chr(0x1D7EC + (code - 0x30)))
-        else:
-            converted.append(ch)
-    return "".join(converted)
+# Thresholds for detecting pre-made Instagram-ready graphics (e.g. 4:5 or 1:1)
+IG_MIN_WIDTH = 800
+IG_MIN_ASPECT = 0.75
+IG_MAX_ASPECT = 1.05
 
-
-def build_caption(article: NewsArticle) -> str:
-    """Format caption with plain headline, bold headline + first sentence, and first-comment note."""
-    headline = re.sub(r"\s+", " ", (article.headline or "")).strip()
-    first_sentence = re.sub(r"\s+", " ", (article.summary or "")).strip()
-
-    # Strip any accidental URLs or hashtags from the body text
-    first_sentence = re.sub(r"https?://\S+", "", first_sentence).strip()
-    first_sentence = re.sub(r"#\S+", "", first_sentence).strip()
-    first_sentence = re.sub(r"\s+", " ", first_sentence).strip()
-
-    bold_headline = to_unicode_bold(headline)
-
-    if first_sentence and first_sentence.lower() != headline.lower():
-        lead_line = f"{bold_headline} {first_sentence}".strip()
-    else:
-        lead_line = bold_headline
-
-    return f"{headline}\n{lead_line}\nLink to news item in first comment".strip()
-
-
-def upload_to_r2(local_path: Path, object_key: str) -> str:
-    endpoint = os.environ["R2_ENDPOINT"].strip()
-    access_key = os.environ["R2_ACCESS_KEY_ID"].strip()
-    secret_key = os.environ["R2_SECRET_ACCESS_KEY"].strip()
-    bucket = os.environ["R2_BUCKET"].strip()
-    public_base = os.environ["R2_PUBLIC_BASE_URL"].strip().rstrip("/")
-
-    s3 = boto3.client(
-        "s3",
-        endpoint_url=endpoint,
-        aws_access_key_id=access_key,
-        aws_secret_access_key=secret_key,
-        config=Config(signature_version="s3v4"),
-        region_name="auto",
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (compatible; FraserburghFCNewsBot/1.0; +https://thebroch.online)"
     )
-    s3.upload_file(
-        str(local_path),
-        bucket,
-        object_key,
-        ExtraArgs={"ContentType": "image/png", "CacheControl": "public, max-age=3600"},
-    )
-    return f"{public_base}/{object_key}"
+}
 
 
-def publish_to_instagram(
-    ig_user_id: str,
-    access_token: str,
-    image_url: str,
-    caption: str,
-    article_url: str,
-) -> str:
-    create_resp = requests.post(
-        f"{GRAPH_BASE_URL}/{ig_user_id}/media",
-        data={
-            "image_url": image_url,
-            "caption": caption,
-            "access_token": access_token,
-        },
-        timeout=30,
-    )
-    create_resp.raise_for_status()
-    creation_id = create_resp.json()["id"]
-
-    for _ in range(10):
-        status_resp = requests.get(
-            f"{GRAPH_BASE_URL}/{creation_id}",
-            params={"fields": "status_code", "access_token": access_token},
-            timeout=15,
-        )
-        status_resp.raise_for_status()
-        status = status_resp.json().get("status_code")
-        if status == "FINISHED":
-            break
-        if status == "ERROR":
-            raise RuntimeError(f"Instagram media container failed: {status_resp.text}")
-        time.sleep(2)
-
-    pub_resp = requests.post(
-        f"{GRAPH_BASE_URL}/{ig_user_id}/media_publish",
-        data={
-            "creation_id": creation_id,
-            "access_token": access_token,
-        },
-        timeout=30,
-    )
-    pub_resp.raise_for_status()
-    ig_media_id = pub_resp.json()["id"]
-
-    comment_resp = requests.post(
-        f"{GRAPH_BASE_URL}/{ig_media_id}/comments",
-        data={
-            "message": f"Read more: {article_url}",
-            "access_token": access_token,
-        },
-        timeout=30,
-    )
-    comment_resp.raise_for_status()
-    return ig_media_id
+def is_instagram_ready_graphic(photo: Image.Image) -> bool:
+    """Return True if the image is already sized like a finished 4:5 or 1:1 social graphic."""
+    width, height = photo.size
+    if width < IG_MIN_WIDTH or height <= 0:
+        return False
+    aspect = width / height
+    return IG_MIN_ASPECT <= aspect <= IG_MAX_ASPECT
 
 
-def publish_to_facebook(
-    fb_page_id: str,
-    access_token: str,
-    image_url: str,
-    caption: str,
-    article_url: str,
-) -> str:
-    photo_resp = requests.post(
-        f"{GRAPH_BASE_URL}/{fb_page_id}/photos",
-        data={
-            "url": image_url,
-            "caption": caption,
-            "access_token": access_token,
-        },
-        timeout=30,
-    )
-    photo_resp.raise_for_status()
-    data = photo_resp.json()
-    post_id = data.get("post_id") or data.get("id")
-
-    if post_id:
-        comment_resp = requests.post(
-            f"{GRAPH_BASE_URL}/{post_id}/comments",
-            data={
-                "message": f"Read more: {article_url}",
-                "access_token": access_token,
-            },
-            timeout=30,
-        )
-        comment_resp.raise_for_status()
-
-    return str(post_id or "")
+def _clean_headline(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
+    return cleaned.upper()
 
 
-def record_posted_article(
-    article: NewsArticle,
-    ig_media_id: str | None = None,
-    state_path: Path = STATE_FILE,
+def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    if FONT_PATH.exists():
+        return ImageFont.truetype(str(FONT_PATH), size=size)
+    return ImageFont.load_default()
+
+
+def _download_image(url: str, timeout: int = 20) -> Image.Image | None:
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=timeout)
+        resp.raise_for_status()
+        img = Image.open(io.BytesIO(resp.content))
+        img = ImageOps.exif_transpose(img)
+        return img.convert("RGB")
+    except Exception:
+        return None
+
+
+def _draw_rounded_photo(
+    canvas: Image.Image,
+    photo: Image.Image | None,
+    box: tuple[int, int, int, int],
+    radius: int = PHOTO_RADIUS,
+    border_width: int = PHOTO_BORDER_WIDTH,
 ) -> None:
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    if state_path.exists():
-        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    x0, y0, x1, y1 = box
+    w = x1 - x0
+    h = y1 - y0
+
+    shadow_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    shadow_draw = ImageDraw.Draw(shadow_layer)
+    shadow_draw.rounded_rectangle(
+        (x0 - 4, y0 + 4, x1 + 4, y1 + 12),
+        radius=radius + 2,
+        fill=(0, 0, 0, 175),
+    )
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=12))
+    canvas.alpha_composite(shadow_layer)
+
+    if photo is not None:
+        fitted = ImageOps.fit(
+            photo,
+            (w, h),
+            method=Image.Resampling.LANCZOS,
+            centering=(0.5, 0.12),
+        ).convert("RGBA")
     else:
-        raw = {"posted": []}
+        fitted = Image.new("RGBA", (w, h), (28, 30, 34, 255))
 
-    if isinstance(raw, list):
-        entries = raw
-        container: dict[str, Any] = {"posted": entries}
-    elif isinstance(raw, dict):
-        entries = raw.setdefault("posted", [])
-        container = raw
-    else:
-        entries = []
-        container = {"posted": entries}
+    mask = Image.new("L", (w, h), 0)
+    mask_draw = ImageDraw.Draw(mask)
+    mask_draw.rounded_rectangle((0, 0, w, h), radius=radius, fill=255)
 
-    entries.append(
-        {
-            "article_id": article.article_id,
-            "url": article.url,
-            "headline": article.headline,
-            "ig_media_id": ig_media_id,
-            "published_at": datetime.now(timezone.utc).isoformat(),
-        }
-    )
+    rounded_photo = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    rounded_photo.paste(fitted, (0, 0), mask=mask)
+    canvas.alpha_composite(rounded_photo, dest=(x0, y0))
 
-    state_path.write_text(
-        json.dumps(container, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
+    overlay = ImageDraw.Draw(canvas)
+    overlay.rounded_rectangle(
+        (x0, y0, x1, y1),
+        radius=radius,
+        outline=(255, 255, 255, 220),
+        width=border_width,
     )
 
 
-def main() -> None:
-    dry_run = os.getenv("DRY_RUN", "false").lower() == "true"
-    override_url = os.getenv("ARTICLE_URL", "").strip() or None
+def _wrap_headline(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    max_width: int,
+    max_height: int,
+    max_lines: int = HEADLINE_MAX_LINES,
+) -> tuple[list[str], ImageFont.FreeTypeFont | ImageFont.ImageFont, int]:
+    words = text.split()
+    if not words:
+        font = _load_font(HEADLINE_MAX_FONT)
+        return ["CLUB NEWS"], font, 16
 
-    articles = get_new_articles(
-        article_url_override=override_url,
-        ignore_state=dry_run and bool(override_url),
-    )
+    # Prefer fitting on a single line if possible down to HEADLINE_SINGLE_LINE_MIN_FONT
+    for font_size in range(HEADLINE_MAX_FONT, HEADLINE_SINGLE_LINE_MIN_FONT - 1, -1):
+        font = _load_font(font_size)
+        bbox = draw.textbbox((0, 0), text, font=font)
+        line_w = bbox[2] - bbox[0]
+        line_h = bbox[3] - bbox[1]
+        if line_w <= max_width and line_h <= max_height:
+            return [text], font, 0
 
-    if not articles:
-        print("No new articles found.")
-        return
+    # Otherwise wrap across up to max_lines
+    for font_size in range(HEADLINE_MAX_FONT, HEADLINE_MIN_FONT - 1, -1):
+        font = _load_font(font_size)
+        line_spacing = max(10, int(font_size * 0.22))
+        lines: list[str] = []
+        current = ""
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        for word in words:
+            candidate = f"{current} {word}".strip()
+            bbox = draw.textbbox((0, 0), candidate, font=font)
+            if (bbox[2] - bbox[0]) <= max_width:
+                current = candidate
+            else:
+                if current:
+                    lines.append(current)
+                current = word
 
-    article = articles[0]
-    safe_id = re.sub(r"[^A-Za-z0-9_-]+", "_", article.article_id)
-    local_graphic = OUTPUT_DIR / f"news_{safe_id}.png"
+        if current:
+            lines.append(current)
 
-    graphic_path = generate_news_graphic(
-        headline=article.headline,
-        image_url=article.image_url,
-        output_path=local_graphic,
-    )
-    caption = build_caption(article)
+        if len(lines) <= max_lines and " ".join(lines) == text:
+            line_heights = [
+                draw.textbbox((0, 0), line, font=font)[3]
+                - draw.textbbox((0, 0), line, font=font)[1]
+                for line in lines
+            ]
+            total_h = sum(line_heights) + line_spacing * max(0, len(lines) - 1)
+            if total_h <= max_height:
+                return lines, font, line_spacing
 
-    print(f"Article ID: {article.article_id}")
-    print(f"Article URL: {article.url}")
-    print(f"Graphic: {graphic_path}")
-    print("--- Caption ---")
-    print(caption)
-    print("--- First Comment ---")
-    print(f"Read more: {article.url}")
+    font = _load_font(HEADLINE_MIN_FONT)
+    line_spacing = max(10, int(HEADLINE_MIN_FONT * 0.22))
+    lines = []
+    current = ""
+    for word in words:
+        candidate = f"{current} {word}".strip()
+        bbox = draw.textbbox((0, 0), candidate, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            current = candidate
+        else:
+            if current:
+                lines.append(current)
+            current = word
+            if len(lines) == max_lines:
+                break
 
-    if dry_run:
-        print("DRY_RUN enabled: skipping R2 upload, social publish, and state update.")
-        return
+    if len(lines) < max_lines and current:
+        lines.append(current)
 
-    access_token = os.environ["META_ACCESS_TOKEN"].strip()
-    ig_user_id = os.environ["IG_USER_ID"].strip()
-    fb_page_id = os.getenv("FB_PAGE_ID", "").strip()
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
 
-    object_key = f"fraserburgh-news/{safe_id}_{int(time.time())}.png"
-    public_image_url = upload_to_r2(graphic_path, object_key)
-
-    ig_media_id = publish_to_instagram(
-        ig_user_id=ig_user_id,
-        access_token=access_token,
-        image_url=public_image_url,
-        caption=caption,
-        article_url=article.url,
-    )
-    print(f"Published to Instagram (media_id={ig_media_id})")
-
-    if fb_page_id:
-        fb_post_id = publish_to_facebook(
-            fb_page_id=fb_page_id,
-            access_token=access_token,
-            image_url=public_image_url,
-            caption=caption,
-            article_url=article.url,
+    last = lines[-1]
+    while (
+        last
+        and (
+            draw.textbbox((0, 0), last, font=font)[2]
+            - draw.textbbox((0, 0), last, font=font)[0]
         )
-        print(f"Published to Facebook (post_id={fb_post_id})")
+        > max_width
+    ):
+        last = last[:-1].rstrip()
+    if last and not last.endswith("…"):
+        trimmed = last
+        while (
+            trimmed
+            and (
+                draw.textbbox((0, 0), f"{trimmed}…", font=font)[2]
+                - draw.textbbox((0, 0), f"{trimmed}…", font=font)[0]
+            )
+            > max_width
+        ):
+            trimmed = trimmed[:-1].rstrip()
+        last = f"{trimmed}…" if trimmed else "…"
+    lines[-1] = last
 
-    record_posted_article(article, ig_media_id=ig_media_id)
-    print(f"Recorded {article.article_id} in {STATE_FILE}")
+    return lines, font, line_spacing
+
+
+def _draw_headline(
+    canvas: Image.Image,
+    headline: str,
+    box: tuple[int, int, int, int] = HEADLINE_BOX,
+) -> None:
+    x0, y0, x1, y1 = box
+    max_width = x1 - x0
+    max_height = y1 - y0
+    text = _clean_headline(headline)
+
+    temp_draw = ImageDraw.Draw(canvas)
+    lines, font, line_spacing = _wrap_headline(temp_draw, text, max_width, max_height)
+    print(
+        f"Headline lines={len(lines)} font_size={getattr(font, 'size', 'default')} "
+        f"box={box}"
+    )
+
+    metrics = []
+    for line in lines:
+        bbox = temp_draw.textbbox((0, 0), line, font=font)
+        w = bbox[2] - bbox[0]
+        h = bbox[3] - bbox[1]
+        metrics.append((line, w, h, bbox[0], bbox[1]))
+
+    total_height = sum(m[2] for m in metrics) + line_spacing * max(0, len(metrics) - 1)
+    start_y = y0 + max(0, (max_height - total_height) // 2)
+
+    pad_x = 28
+    pad_y = 12
+    max_line_w = max((m[1] for m in metrics), default=0)
+    bg_left = max(24, (1080 - max_line_w) // 2 - pad_x)
+    bg_right = min(1056, (1080 + max_line_w) // 2 + pad_x)
+    bg_top = max(y0 - 6, start_y - pad_y)
+    bg_bottom = min(y1 + 6, start_y + total_height + pad_y)
+
+    backing = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    backing_draw = ImageDraw.Draw(backing)
+    backing_draw.rounded_rectangle(
+        (bg_left, bg_top, bg_right, bg_bottom),
+        radius=14,
+        fill=(12, 13, 16, 170),
+    )
+    canvas.alpha_composite(backing)
+
+    draw = ImageDraw.Draw(canvas)
+    cur_y = start_y
+    stroke_w = max(2, int(getattr(font, "size", 48) * 0.05))
+
+    for line, w, h, bx0, by0 in metrics:
+        draw_x = (1080 - w) // 2 - bx0
+        draw_y = cur_y - by0
+        draw.text(
+            (draw_x, draw_y),
+            line,
+            font=font,
+            fill=(255, 255, 255, 255),
+            stroke_width=stroke_w,
+            stroke_fill=(10, 10, 12, 230),
+        )
+        cur_y += h + line_spacing
+
+
+def generate_news_graphic(
+    headline: str,
+    image_url: str | None = None,
+    output_path: Path | None = None,
+) -> Path:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    target_path = output_path or (OUTPUT_DIR / "news_preview.png")
+
+    photo = _download_image(image_url) if image_url else None
+
+    if photo is not None and is_instagram_ready_graphic(photo):
+        print(
+            f"Using existing Instagram-ready graphic directly "
+            f"({photo.width}x{photo.height})"
+        )
+        photo.save(target_path, format="PNG", optimize=True)
+        return target_path
+
+    if not FRAME_PATH.exists():
+        raise FileNotFoundError(f"Missing template frame: {FRAME_PATH}")
+
+    print(f"Rendering template graphic with PHOTO_BOX={PHOTO_BOX}")
+    frame = Image.open(FRAME_PATH).convert("RGBA")
+    if frame.size != CANVAS_SIZE:
+        frame = frame.resize(CANVAS_SIZE, Image.Resampling.LANCZOS)
+
+    _draw_rounded_photo(frame, photo, PHOTO_BOX)
+    _draw_headline(frame, headline, HEADLINE_BOX)
+
+    final_img = frame.convert("RGB")
+    final_img.save(target_path, format="PNG", optimize=True)
+    return target_path
 
 
 if __name__ == "__main__":
-    main()
+    sample_headline = os.getenv(
+        "TEST_HEADLINE",
+        "DEBUT FOR AARON FRASER",
+    )
+    sample_img = os.getenv("TEST_IMAGE_URL") or None
+    out = generate_news_graphic(sample_headline, image_url=sample_img)
+    print(f"Saved graphic to {out}")
