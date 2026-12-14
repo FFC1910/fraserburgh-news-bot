@@ -27,10 +27,11 @@ HEADLINE_MAX_FONT = 64
 HEADLINE_SINGLE_LINE_MIN_FONT = 38
 HEADLINE_MIN_FONT = 32
 
-# Thresholds for detecting pre-made social-ready graphics (e.g. 4:5, 1:1, or portrait posters)
-IG_MIN_WIDTH = 500
-IG_MIN_ASPECT = 0.65
-IG_MAX_ASPECT = 1.25
+# Thresholds for detecting pre-made graphics suitable for Facebook & Instagram
+SOCIAL_MIN_WIDTH = 500
+SOCIAL_MIN_HEIGHT = 500
+SOCIAL_MIN_ASPECT = 0.55
+SOCIAL_MAX_ASPECT = 1.50
 
 HEADERS = {
     "User-Agent": (
@@ -44,12 +45,12 @@ HEADERS = {
 
 
 def is_instagram_ready_graphic(photo: Image.Image) -> bool:
-    """Return True if the image is already sized like a finished social graphic."""
+    """Return True if the image is already in a suitable size & format for FB/IG."""
     width, height = photo.size
-    if width < IG_MIN_WIDTH or height <= 0:
+    if width < SOCIAL_MIN_WIDTH or height < SOCIAL_MIN_HEIGHT:
         return False
     aspect = width / height
-    return IG_MIN_ASPECT <= aspect <= IG_MAX_ASPECT
+    return SOCIAL_MIN_ASPECT <= aspect <= SOCIAL_MAX_ASPECT
 
 
 def _clean_headline(text: str) -> str:
@@ -344,8 +345,8 @@ def generate_news_graphic(
 
     if photo is not None and is_instagram_ready_graphic(photo):
         print(
-            f"Using existing Instagram-ready graphic directly "
-            f"({photo.width}x{photo.height})"
+            f"Using existing suitable graphic directly "
+            f"({photo.width}x{photo.height}), skipping news_frame.png"
         )
         photo.save(target_path, format="PNG", optimize=True)
         return target_path
