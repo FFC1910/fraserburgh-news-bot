@@ -11,7 +11,7 @@ from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
-BASE_URL = "https://thebroch.online"
+BASE_URL = "https://www.thebroch.online"
 NEWS_INDEX_URL = f"{BASE_URL}/news"
 STATE_FILE = Path("state/posted_articles.json")
 
@@ -21,6 +21,28 @@ HEADERS = {
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
+
+SITE_TITLE_NOISE = {
+    "the broch online",
+    "fraserburgh fc",
+    "fraserburgh football club",
+    "the broch",
+    "club news",
+    "news",
+}
+
+ABBREVIATIONS = (
+    "fc.",
+    "st.",
+    "mr.",
+    "mrs.",
+    "ms.",
+    "dr.",
+    "no.",
+    "vs.",
+    "u.k.",
+    "u.s.",
+)
 
 
 @dataclass
@@ -74,10 +96,10 @@ def extract_article_id(url: str) -> str:
     return parts[-1] if parts else url
 
 
-def fetch_html(url: str, timeout: int = 20) -> str:
-    resp = requests.get(url, headers=HEADERS, timeout=timeout)
+def fetch_html(url: str, timeout: int = 20) -> tuple[str, str]:
+    resp = requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True)
     resp.raise_for_status()
-    return resp.text
+    return resp.url, resp.text
 
 
 def discover_news_urls(index_html: str, limit: int = 10) -> list[str]:
@@ -93,8 +115,8 @@ def discover_news_urls(index_html: str, limit: int = 10) -> list[str]:
         if parsed.netloc and "thebroch.online" not in parsed.netloc:
             continue
 
-        if re.search(r"/news/[^/?#]+/?$", parsed.path):
-            clean_url = f"{BASE_URL}{parsed.path.rstrip('/')}"
+        if re.search(r"/news/[^/?#]+(?:/[^/?#]+)?/?$", parsed.path):
+            clean_url = f"{parsed.scheme or 'https'}://{parsed.netloc or 'www.thebroch.online'}{parsed.path.rstrip('/')}"
             if clean_url not in seen:
                 seen.add(clean_url)
                 found.append(clean_url)
@@ -110,41 +132,109 @@ def _clean_text(text: str | None) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+def _is_generic_site_title(text: str) -> bool:
+    return text.strip().lower() in SITE_TITLE_NOISE
+
+
+def _clean_article_headline(raw_title: str, article_id: str) -> str:
+    title = re.sub(r"\s+", " ", (raw_title or "")).strip()
+    title = re.sub(
+        r"^\s*The Broch Online\s*[-–—|:]\s*",
+        "",
+        title,
+        flags=re.I,
+    ).strip()
+    title = re.sub(
+        r"\s*[-–—|:]\s*(?:News|The Broch Online|The Broch|Fraserburgh FC)\s*$",
+        "",
+        title,
+        flags=re.I,
+    ).strip()
+    if not title or title.lower() in SITE_TITLE_NOISE:
+        return f"Club News #{article_id}"
+    return title
+
+
+def extract_first_sentence(text: str, max_chars: int = 280) -> str:
+    """Extract the first complete sentence from article text without splitting abbreviations."""
+    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
+    if not cleaned:
+        return ""
+
+    for idx, ch in enumerate(cleaned):
+        if ch not in ".!?":
+            continue
+
+        next_idx = idx + 1
+        while next_idx < len(cleaned) and cleaned[next_idx] in ".!?\"')]}":
+            next_idx += 1
+
+        if next_idx < len(cleaned) and not cleaned[next_idx].isspace():
+            continue
+
+        token_start = idx
+        while token_start > 0 and not cleaned[token_start - 1].isspace():
+            token_start -= 1
+        token = cleaned[token_start : idx + 1].lower()
+        if token in ABBREVIATIONS or (len(token) == 2 and token[0].isalpha()):
+            continue
+
+        sentence = cleaned[:next_idx].strip()
+        if len(sentence) >= 20:
+            if len(sentence) > max_chars:
+                sentence = sentence[: max_chars - 1].rsplit(" ", 1)[0].strip() + "…"
+            return sentence
+
+    if len(cleaned) > max_chars:
+        return cleaned[: max_chars - 1].rsplit(" ", 1)[0].strip() + "…"
+    return cleaned
+
+
 def parse_article_page(url: str, html: str) -> NewsArticle:
     soup = BeautifulSoup(html, "html.parser")
     article_id = extract_article_id(url)
+    scope = soup.find("article") or soup.find("main") or soup
 
-    # Headline: prefer h1, fallback to og:title or <title>
-    headline = ""
-    h1 = soup.find("h1")
-    if h1:
-        headline = _clean_text(h1.get_text(" ", strip=True))
-    if not headline:
-        og_title = soup.find("meta", property="og:title")
-        if og_title and og_title.get("content"):
-            headline = _clean_text(og_title["content"])
-    if not headline and soup.title:
-        headline = _clean_text(soup.title.get_text(" ", strip=True))
-    headline = re.sub(r"\s*[|\-–—]\s*(Fraserburgh FC|The Broch).*$", "", headline, flags=re.I).strip()
-
-    # Summary: prefer og:description, meta description, or first substantial paragraph
-    summary = ""
-    for attrs in (
-        {"property": "og:description"},
-        {"name": "description"},
-    ):
-        meta = soup.find("meta", attrs=attrs)
-        if meta and meta.get("content"):
-            summary = _clean_text(meta["content"])
+    # Headline: check headings inside article/main first, ignoring generic site titles
+    raw_headline = ""
+    for tag in scope.find_all(["h1", "h2"]):
+        candidate = _clean_text(tag.get_text(" ", strip=True))
+        if candidate and not _is_generic_site_title(candidate):
+            raw_headline = candidate
             break
 
-    if not summary:
-        container = soup.find("article") or soup.find("main") or soup
-        for p in container.find_all("p"):
-            txt = _clean_text(p.get_text(" ", strip=True))
-            if len(txt) >= 40:
-                summary = txt
+    if not raw_headline:
+        for tag in soup.find_all(["h1", "h2"]):
+            candidate = _clean_text(tag.get_text(" ", strip=True))
+            if candidate and not _is_generic_site_title(candidate):
+                raw_headline = candidate
                 break
+
+    if not raw_headline:
+        og_title = soup.find("meta", property="og:title")
+        if og_title and og_title.get("content"):
+            raw_headline = _clean_text(og_title["content"])
+
+    if not raw_headline and soup.title:
+        raw_headline = _clean_text(soup.title.get_text(" ", strip=True))
+
+    headline = _clean_article_headline(raw_headline, article_id)
+
+    # First sentence from article paragraphs; fallback to meta descriptions
+    body_paragraphs: list[str] = []
+    for p in scope.find_all("p"):
+        txt = _clean_text(p.get_text(" ", strip=True))
+        if len(txt) >= 35 and not txt.lower().startswith(("read more", "share this", "cookie")):
+            body_paragraphs.append(txt)
+
+    first_sentence = extract_first_sentence(" ".join(body_paragraphs))
+    if not first_sentence:
+        for attrs in ({"property": "og:description"}, {"name": "description"}):
+            meta = soup.find("meta", attrs=attrs)
+            if meta and meta.get("content"):
+                first_sentence = extract_first_sentence(meta["content"])
+                if first_sentence:
+                    break
 
     # Article image: prefer og:image, fallback to first article/main <img>
     image_url: str | None = None
@@ -153,8 +243,7 @@ def parse_article_page(url: str, html: str) -> NewsArticle:
         image_url = urljoin(url, og_img["content"].strip())
 
     if not image_url:
-        container = soup.find("article") or soup.find("main") or soup
-        for img in container.find_all("img", src=True):
+        for img in scope.find_all("img", src=True):
             src = img["src"].strip()
             if not src or src.startswith("data:"):
                 continue
@@ -167,8 +256,8 @@ def parse_article_page(url: str, html: str) -> NewsArticle:
     return NewsArticle(
         article_id=article_id,
         url=url,
-        headline=headline or f"Club News #{article_id}",
-        summary=summary,
+        headline=headline,
+        summary=first_sentence,
         image_url=image_url,
     )
 
@@ -183,7 +272,7 @@ def get_new_articles(
     if article_url_override:
         urls = [article_url_override.strip()]
     else:
-        index_html = fetch_html(NEWS_INDEX_URL)
+        _, index_html = fetch_html(NEWS_INDEX_URL)
         urls = discover_news_urls(index_html)
 
     articles: list[NewsArticle] = []
@@ -191,10 +280,12 @@ def get_new_articles(
         art_id = extract_article_id(url)
         if not article_url_override and (art_id in posted or url in posted):
             continue
-        html = fetch_html(url)
-        article = parse_article_page(url, html)
+        final_url, html = fetch_html(url)
+        article = parse_article_page(final_url, html)
         if not article_url_override and (
-            article.article_id in posted or article.url in posted
+            article.article_id in posted
+            or article.url in posted
+            or url in posted
         ):
             continue
         articles.append(article)
