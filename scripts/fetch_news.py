@@ -1,21 +1,22 @@
 from __future__ import annotations
 
+import importlib
 import json
+import os
 import re
-from dataclasses import dataclass
-from datetime import date, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
 
-BASE_URL = "https://www.thebroch.online"
-NEWS_INDEX_URL = f"{BASE_URL}/news"
-STATE_FILE = Path("state/posted_articles.json")
+from generate_news_graphic import generate_news_graphic
 
-MIN_PUBLISH_DATE = date(2026, 12, 14)
+BASE_DIR = Path(__file__).resolve().parent.parent
+STATE_FILE = BASE_DIR / "state" / "posted_articles.json"
+OUTPUT_DIR = BASE_DIR / "output"
+GRAPH_API_BASE = "https://graph.facebook.com/v26.0"
 
 HEADERS = {
     "User-Agent": (
@@ -23,320 +24,320 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Referer": f"{BASE_URL}/",
+    "Referer": "https://www.thebroch.online/",
 }
 
-_ORDINAL_RE = re.compile(r"\b(\d{1,2})(st|nd|rd|th)\b", re.IGNORECASE)
-_DATE_PATTERNS = (
-    re.compile(
-        r"\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)?\s*"
-        r"(\d{1,2}\s+(?:January|February|March|April|May|June|July|August|"
-        r"September|October|November|December)\s+\d{4})\b",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)?\s*"
-        r"(\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{4})\b",
-        re.IGNORECASE,
-    ),
-    re.compile(r"\b(\d{4}-\d{2}-\d{2})\b"),
-    re.compile(r"\b(\d{1,2}/\d{1,2}/\d{4})\b"),
-)
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-@dataclass
-class NewsArticle:
-    article_id: str
-    url: str
-    headline: str
-    summary: str
-    image_url: str | None = None
-    published_date: date | None = None
+def _load_posted_state(path: Path = STATE_FILE) -> dict[str, Any]:
+    if not path.exists():
+        return {"posted": []}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return {"posted": data}
+        if isinstance(data, dict) and isinstance(data.get("posted"), list):
+            return data
+    except Exception as exc:
+        print(f"Warning: could not read {path}: {exc}")
+    return {"posted": []}
 
 
-def fetch_html(url: str, timeout: int = 20) -> tuple[str, str]:
-    resp = requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True)
-    resp.raise_for_status()
-    resp.encoding = resp.apparent_encoding or resp.encoding or "utf-8"
-    return str(resp.url), resp.text
+def _save_posted_state(state: dict[str, Any], path: Path = STATE_FILE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
 
-def extract_article_id(url: str) -> str:
-    parsed = urlparse(url)
-    parts = [p for p in parsed.path.strip("/").split("/") if p]
-    if not parts:
-        return url.strip().rstrip("/")
-    if len(parts) >= 2 and parts[0].lower() == "news":
-        return parts[1].strip()
-    return parts[-1].strip()
-
-
-def _parse_date_string(raw_text: str) -> date | None:
-    if not raw_text:
-        return None
-    cleaned = _ORDINAL_RE.sub(r"\1", raw_text)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    for pattern in _DATE_PATTERNS:
-        match = pattern.search(cleaned)
-        if not match:
-            continue
-        candidate = match.group(1).strip()
-        for fmt in ("%d %B %Y", "%d %b %Y", "%Y-%m-%d", "%d/%m/%Y"):
-            try:
-                return datetime.strptime(candidate, fmt).date()
-            except ValueError:
-                continue
-    return None
-
-
-def extract_article_date(html: str) -> date | None:
-    """Extract the article date from #ListPageContent .headercaption, with fallback."""
-    if not html:
-        return None
-    soup = BeautifulSoup(html, "html.parser")
-    caption = soup.select_one("#ListPageContent .headercaption, .headercaption")
-    if caption:
-        parsed = _parse_date_string(caption.get_text(" ", strip=True))
-        if parsed:
-            return parsed
-    return _parse_date_string(soup.get_text(" ", strip=True))
-
-
-def should_skip_for_cutoff(
-    html: str,
-    url: str = "",
-    cutoff: date = MIN_PUBLISH_DATE,
-) -> bool:
-    """Return True if a date is found and strictly earlier than MIN_PUBLISH_DATE."""
-    parsed = extract_article_date(html)
-    if parsed is not None and parsed < cutoff:
-        print(
-            f"Skipping pre-cutoff article ({parsed.isoformat()} < {cutoff.isoformat()}): {url}"
-        )
-        return True
+def _already_posted(state: dict[str, Any], article_id: str | None, article_url: str | None) -> bool:
+    for entry in state.get("posted", []):
+        if isinstance(entry, dict):
+            if article_id and str(entry.get("id", "")) == str(article_id):
+                return True
+            if article_url and str(entry.get("url", "")) == str(article_url):
+                return True
+        elif isinstance(entry, str):
+            if article_url and entry == article_url:
+                return True
+            if article_id and entry == str(article_id):
+                return True
     return False
 
 
-def discover_news_urls(html: str, limit: int = 20) -> list[str]:
-    soup = BeautifulSoup(html, "html.parser")
-    urls: list[str] = []
-    seen: set[str] = set()
-
-    for anchor in soup.find_all("a", href=True):
-        href = anchor["href"].strip()
-        if not href or href.startswith("#") or href.startswith("javascript:"):
-            continue
-        full_url = urljoin(BASE_URL, href)
-        parsed = urlparse(full_url)
-        if parsed.netloc and "thebroch.online" not in parsed.netloc:
-            continue
-        path = parsed.path.rstrip("/")
-        if re.match(r"^/news/\d+(?:/[^/?#]+)?$", path, flags=re.IGNORECASE):
-            clean_url = f"{BASE_URL}{path}"
-            if clean_url not in seen:
-                seen.add(clean_url)
-                urls.append(clean_url)
-                if len(urls) >= limit:
-                    break
-    return urls
+def _record_posted_article(
+    state: dict[str, Any],
+    article_id: str | None,
+    article_url: str | None,
+    headline: str | None = None,
+) -> None:
+    if _already_posted(state, article_id, article_url):
+        return
+    state.setdefault("posted", []).append(
+        {
+            "id": str(article_id or ""),
+            "url": str(article_url or ""),
+            "headline": str(headline or ""),
+        }
+    )
 
 
-def _derive_headline_from_slug(page_url: str, fallback_title: str = "") -> str:
-    path = urlparse(page_url).path.rstrip("/")
-    parts = [p for p in path.split("/") if p]
-    if len(parts) >= 3 and parts[0].lower() == "news":
-        slug = re.sub(r"[-_]+", " ", parts[-1]).strip()
-        if slug and not slug.isdigit():
-            return slug.title()
-    return fallback_title or "Club News"
+def build_caption(headline: str, summary: str) -> str:
+    clean_headline = re.sub(r"\s+", " ", (headline or "").strip())
+    clean_summary = re.sub(r"\s+", " ", (summary or "").strip())
+
+    clean_headline = re.sub(r"#\w+", "", clean_headline).strip()
+    clean_summary = re.sub(r"#\w+", "", clean_summary).strip()
+
+    parts: list[str] = []
+    if clean_headline:
+        parts.append(clean_headline)
+    if clean_summary:
+        parts.append(clean_summary)
+    parts.append("Full story in the first comment / on the website.")
+
+    caption = "\n\n".join(parts)
+    caption = re.sub(r"(?m)^#\w+.*\n?", "", caption)
+    caption = re.sub(r"#\w+", "", caption).strip()
+    return caption
 
 
-def _extract_headline_and_summary(
-    soup: BeautifulSoup, fallback_title: str = "", page_url: str = ""
-) -> tuple[str, str]:
-    headline = ""
+def _publish_to_facebook(
+    image_path: Path,
+    caption: str,
+    article_url: str,
+    dry_run: bool,
+) -> None:
+    print(f"Facebook first comment URL: {article_url}")
+    if dry_run:
+        print("DRY_RUN enabled: skipping Facebook post and first comment.")
+        return
+
+    page_id = (os.getenv("FB_PAGE_ID") or "").strip()
+    access_token = (os.getenv("FB_PAGE_ACCESS_TOKEN") or "").strip()
+    if not page_id or not access_token:
+        raise RuntimeError("Missing FB_PAGE_ID or FB_PAGE_ACCESS_TOKEN for live Facebook publish.")
+
+    with image_path.open("rb") as fh:
+        photo_resp = requests.post(
+            f"{GRAPH_API_BASE}/{page_id}/photos",
+            data={
+                "caption": caption,
+                "access_token": access_token,
+            },
+            files={"source": (image_path.name, fh, "image/png")},
+            timeout=30,
+        )
+    photo_resp.raise_for_status()
+    photo_data = photo_resp.json()
+
+    target_post_id = photo_data.get("post_id") or photo_data.get("id")
+    if not target_post_id:
+        raise RuntimeError(f"Unexpected Facebook photo response: {photo_data}")
+
+    comment_resp = requests.post(
+        f"{GRAPH_API_BASE}/{target_post_id}/comments",
+        data={
+            "message": article_url,
+            "access_token": access_token,
+        },
+        timeout=30,
+    )
+    comment_resp.raise_for_status()
+    comment_data = comment_resp.json()
+    print(f"Published Facebook post {target_post_id} with first comment {comment_data.get('id')}")
+
+
+def _normalize_article(raw: Any, fallback_url: str = "") -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raw = {
+            "id": getattr(raw, "id", ""),
+            "url": getattr(raw, "url", fallback_url),
+            "headline": getattr(raw, "headline", "") or getattr(raw, "title", ""),
+            "summary": getattr(raw, "summary", "") or getattr(raw, "body", ""),
+            "published_date": getattr(raw, "published_date", "") or getattr(raw, "date", ""),
+            "image_url": getattr(raw, "image_url", None) or getattr(raw, "image", None),
+        }
+    url = str(raw.get("url") or fallback_url or "")
+    article_id = str(raw.get("id") or "")
+    if not article_id and url:
+        match = re.search(r"/news/(\d+)", url)
+        article_id = match.group(1) if match else url
+    return {
+        "id": article_id,
+        "url": url,
+        "headline": str(raw.get("headline") or raw.get("title") or "").strip(),
+        "summary": str(raw.get("summary") or raw.get("body") or "").strip(),
+        "published_date": str(raw.get("published_date") or raw.get("date") or "").strip(),
+        "image_url": raw.get("image_url") or raw.get("image"),
+    }
+
+
+def _scrape_single_article(article_url: str) -> dict[str, Any]:
+    resp = requests.get(article_url, headers=HEADERS, timeout=20)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+
     container = soup.select_one("#ListPageContent") or soup
+    caption_el = container.select_one(".headercaption")
+    published_date = caption_el.get_text(" ", strip=True) if caption_el else ""
 
-    for selector in (
-        ".headertitle",
-        "h1",
-        "h2",
-        "h3",
-        ".panel-heading",
-        ".article-title",
-    ):
+    headline = ""
+    for selector in ("h1", "h2", ".news-title", ".article-title", "strong", "b"):
         el = container.select_one(selector)
         if el:
             txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
-            if txt and txt.lower() not in {"news", "home > news", "the broch online"}:
+            if txt and txt.lower() not in {"edit", "view", "club news"}:
                 headline = txt
                 break
 
     if not headline:
-        headline = _derive_headline_from_slug(page_url, fallback_title=fallback_title)
+        slug_match = re.search(r"/news/\d+/([^/?#]+)", article_url)
+        if slug_match:
+            headline = slug_match.group(1).replace("-", " ").title()
 
-    paragraphs: list[str] = []
-    for p in container.find_all("p"):
-        txt = re.sub(r"\s+", " ", p.get_text(" ", strip=True)).strip()
-        if len(txt) >= 25:
-            paragraphs.append(txt)
+    paragraphs = [
+        re.sub(r"\s+", " ", p.get_text(" ", strip=True)).strip()
+        for p in container.select("p")
+    ]
+    paragraphs = [
+        p
+        for p in paragraphs
+        if p
+        and p.lower() not in {"edit", "view"}
+        and not p.lower().startswith("sunday ")
+        and not p.lower().startswith("monday ")
+        and not p.lower().startswith("tuesday ")
+        and not p.lower().startswith("wednesday ")
+        and not p.lower().startswith("thursday ")
+        and not p.lower().startswith("friday ")
+        and not p.lower().startswith("saturday ")
+    ]
+    summary = paragraphs[0] if paragraphs else ""
 
-    if not paragraphs:
-        panel_body = container.select_one(".panel-body") or container
-        for line in panel_body.get_text("\n", strip=True).splitlines():
-            clean_line = re.sub(r"\s+", " ", line).strip()
-            if len(clean_line) >= 35 and not clean_line.lower().startswith("news item "):
-                paragraphs.append(clean_line)
+    img_el = container.select_one("img[src]")
+    image_url = urljoin(article_url, img_el["src"]) if img_el and img_el.get("src") else None
 
-    summary = " ".join(paragraphs[:2]).strip()
-    return headline, summary
+    return _normalize_article(
+        {
+            "url": article_url,
+            "headline": headline,
+            "summary": summary,
+            "published_date": published_date,
+            "image_url": image_url,
+        },
+        fallback_url=article_url,
+    )
 
 
-def _resolve_image_url(src: str, page_url: str) -> str:
-    cleaned = src.strip()
-    parsed = urlparse(cleaned)
-    if parsed.scheme in {"http", "https"}:
-        base_resolved = cleaned
-    elif cleaned.startswith("/"):
-        base_resolved = urljoin(f"{BASE_URL}/", cleaned)
+def _load_override_article(override_url: str) -> dict[str, Any]:
+    try:
+        mod = importlib.import_module("fetch_news")
+        for fn_name in ("parse_article_page", "fetch_article", "get_article"):
+            fn = getattr(mod, fn_name, None)
+            if callable(fn):
+                return _normalize_article(fn(override_url), fallback_url=override_url)
+    except Exception as exc:
+        print(f"Using built-in article parser for override URL ({exc})")
+    return _scrape_single_article(override_url)
+
+
+def _fetch_standard_items() -> list[dict[str, Any]]:
+    mod = importlib.import_module("fetch_news")
+    for fn_name in ("fetch_news_items", "get_new_news_items", "fetch_news", "get_news_items", "main"):
+        fn = getattr(mod, fn_name, None)
+        if callable(fn):
+            res = fn()
+            if isinstance(res, list):
+                return [_normalize_article(x) for x in res]
+    raise AttributeError(
+        "No news-fetching function found in scripts/fetch_news.py "
+        "(expected one of fetch_news_items, get_new_news_items, fetch_news, get_news_items)."
+    )
+
+
+def _output_path_for_article(article: dict[str, Any]) -> Path:
+    article_id = str(article.get("id") or "").strip()
+    if article_id:
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "-", article_id).strip("-")
+        if safe_id:
+            return OUTPUT_DIR / f"{safe_id}.png"
+    slug = re.sub(r"[^a-z0-9]+", "-", str(article.get("headline") or "news").lower()).strip("-")
+    return OUTPUT_DIR / f"{slug or 'news'}.png"
+
+
+def main() -> None:
+    dry_run = _env_bool("DRY_RUN", default=True)
+    override_url = (
+        os.getenv("ARTICLE_URL_OVERRIDE") or os.getenv("TEST_ARTICLE_URL") or ""
+    ).strip()
+
+    state = _load_posted_state()
+
+    if override_url:
+        print(f"Running explicit override URL (bypassing date cutoff & posted check): {override_url}")
+        candidates = [_load_override_article(override_url)]
     else:
-        # Site assets like "img/thebroch/..." live under the site root, not /news/<id>/
-        base_resolved = urljoin(f"{BASE_URL}/", cleaned.lstrip("/"))
+        candidates = _fetch_standard_items()
+        candidates = [
+            item
+            for item in candidates
+            if not _already_posted(state, item.get("id"), item.get("url"))
+        ]
 
-    parts = urlparse(base_resolved)
-    encoded_path = quote(parts.path, safe="/%")
-    return parts._replace(path=encoded_path).geturl()
+    if not candidates:
+        print("No eligible news items to process.")
+        return
 
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    state_changed = False
 
-def _extract_candidate_image(soup: BeautifulSoup, page_url: str) -> str | None:
-    container = (
-        soup.select_one("#ListPageContent .panel-body")
-        or soup.select_one("#ListPageContent")
-        or soup
-    )
-    for img in container.find_all("img", src=True):
-        src = img["src"].strip()
-        if not src:
-            continue
-        low = src.lower()
-        if any(
-            skip in low
-            for skip in ("teamexpertsmall", "statcounter", "pixel", "spacer")
-        ):
-            continue
-        return _resolve_image_url(src, page_url)
-    return None
+    for item in candidates:
+        article_id = str(item.get("id") or "")
+        article_url = str(item.get("url") or override_url or "")
+        headline = str(item.get("headline") or "")
+        summary = str(item.get("summary") or "")
+        published_date = str(item.get("published_date") or "")
+        image_url = item.get("image_url")
 
+        graphic_path = _output_path_for_article(item)
+        generated = generate_news_graphic(
+            headline=headline,
+            image_url=image_url,
+            output_path=graphic_path,
+        )
 
-def parse_article(url: str, html: str | None = None) -> NewsArticle:
-    final_url = url
-    page_html = html
-    if page_html is None:
-        final_url, page_html = fetch_html(url)
+        caption = build_caption(headline=headline, summary=summary)
 
-    soup = BeautifulSoup(page_html, "html.parser")
-    article_id = extract_article_id(final_url)
-    published_date = extract_article_date(page_html)
-    headline, summary = _extract_headline_and_summary(
-        soup, fallback_title=article_id, page_url=final_url
-    )
-    image_url = _extract_candidate_image(soup, final_url)
+        print(f"Prepared article: id={article_id} url={article_url}")
+        print(f"Headline: {headline}")
+        if published_date:
+            print(f"Published date: {published_date}")
+        print(f"Graphic path: {generated}")
+        print("Caption preview:")
+        print(caption)
 
-    return NewsArticle(
-        article_id=article_id,
-        url=final_url,
-        headline=headline,
-        summary=summary,
-        image_url=image_url,
-        published_date=published_date,
-    )
+        _publish_to_facebook(
+            image_path=Path(generated),
+            caption=caption,
+            article_url=article_url,
+            dry_run=dry_run,
+        )
 
+        if not dry_run:
+            _record_posted_article(state, article_id=article_id, article_url=article_url, headline=headline)
+            state_changed = True
+        else:
+            print("DRY_RUN enabled: skipping social publishing and state update.")
 
-def load_posted_state(state_path: Path = STATE_FILE) -> tuple[set[str], set[str]]:
-    known_ids: set[str] = set()
-    known_urls: set[str] = set()
-
-    if not state_path.exists():
-        return known_ids, known_urls
-
-    raw: Any = json.loads(state_path.read_text(encoding="utf-8"))
-    entries = (
-        raw.get("posted", [])
-        if isinstance(raw, dict)
-        else (raw if isinstance(raw, list) else [])
-    )
-
-    for item in entries:
-        if isinstance(item, dict):
-            if item.get("article_id"):
-                known_ids.add(str(item["article_id"]).strip())
-            if item.get("url"):
-                known_urls.add(str(item["url"]).strip().rstrip("/"))
-        elif isinstance(item, str):
-            known_urls.add(item.strip().rstrip("/"))
-
-    return known_ids, known_urls
+    if state_changed and not dry_run:
+        _save_posted_state(state)
+        print(f"Updated posted state in {STATE_FILE}")
 
 
-def get_new_articles(
-    state_path: Path = STATE_FILE,
-    limit: int = 10,
-    cutoff: date = MIN_PUBLISH_DATE,
-    article_url_override: str | None = None,
-    ignore_state: bool = False,
-    ignore_cutoff: bool = False,
-) -> list[NewsArticle]:
-    known_ids, known_urls = (
-        (set(), set()) if ignore_state else load_posted_state(state_path)
-    )
-
-    if article_url_override and article_url_override.strip():
-        override_url = article_url_override.strip().rstrip("/")
-        final_url, article_html = fetch_html(override_url)
-        if not ignore_cutoff and should_skip_for_cutoff(
-            article_html, url=final_url, cutoff=cutoff
-        ):
-            return []
-        article = parse_article(final_url, html=article_html)
-        return [article]
-
-    index_url, index_html = fetch_html(NEWS_INDEX_URL)
-    candidate_urls = discover_news_urls(index_html, limit=limit * 2)
-
-    new_articles: list[NewsArticle] = []
-    seen_batch: set[str] = set()
-
-    for url in candidate_urls:
-        norm_url = url.rstrip("/")
-        art_id = extract_article_id(norm_url)
-        if norm_url in seen_batch or art_id in seen_batch:
-            continue
-        seen_batch.add(norm_url)
-        seen_batch.add(art_id)
-
-        if not ignore_state and (art_id in known_ids or norm_url in known_urls):
-            continue
-
-        try:
-            final_url, article_html = fetch_html(norm_url)
-        except Exception as exc:
-            print(f"Failed to fetch article '{norm_url}': {exc}")
-            continue
-
-        if not ignore_cutoff and should_skip_for_cutoff(
-            article_html, url=final_url, cutoff=cutoff
-        ):
-            continue
-
-        article = parse_article(final_url, html=article_html)
-        if not ignore_state and (
-            article.article_id in known_ids or article.url.rstrip("/") in known_urls
-        ):
-            continue
-
-        new_articles.append(article)
-        if len(new_articles) >= limit:
-            break
-
-    return new_articles
+if __name__ == "__main__":
+    main()
