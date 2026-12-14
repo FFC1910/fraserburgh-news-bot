@@ -4,7 +4,7 @@ import io
 import os
 import re
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
@@ -33,6 +33,19 @@ SOCIAL_MIN_HEIGHT = 400
 SOCIAL_MIN_ASPECT = 0.50
 SOCIAL_MAX_ASPECT = 2.00
 
+PREMADE_GRAPHIC_TOKENS = (
+    "fig_500",
+    "fig 500",
+    "poster",
+    "graphic",
+    "flyer",
+    "banner",
+    "announce",
+    "lineup",
+    "result",
+    "fixture",
+)
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -44,39 +57,25 @@ HEADERS = {
 }
 
 
-def _looks_like_cutout(photo: Image.Image) -> bool:
-    """Detect player cutouts sitting on a solid/near-black studio backdrop."""
-    sample = photo.convert("RGB").resize((120, 150), Image.Resampling.BILINEAR)
-    pixels = list(sample.getdata())
-    w, h = sample.size
-
-    border_dark = 0
-    border_total = 0
-    for y in range(h):
-        for x in range(w):
-            if x < 8 or x >= w - 8 or y < 8:
-                r, g, b = pixels[y * w + x]
-                border_total += 1
-                if r <= 18 and g <= 18 and b <= 18:
-                    border_dark += 1
-
-    near_black_total = sum(1 for r, g, b in pixels if r <= 14 and g <= 14 and b <= 14)
-    border_ratio = (border_dark / border_total) if border_total else 0.0
-    overall_ratio = (near_black_total / len(pixels)) if pixels else 0.0
-
-    # Cutout portraits typically have very dark/black borders and a large dark background area
-    return border_ratio >= 0.85 and overall_ratio >= 0.45
-
-
-def is_instagram_ready_graphic(photo: Image.Image) -> bool:
-    """Return True if the image is a finished social graphic (not a raw cutout)."""
-    if _looks_like_cutout(photo):
-        return False
+def _is_premade_graphic(photo: Image.Image, source_url: str | None = None) -> bool:
+    """Return True only when the image looks like a finished poster/graphic rather than a photo/cutout."""
     width, height = photo.size
     if width < SOCIAL_MIN_WIDTH or height < SOCIAL_MIN_HEIGHT:
         return False
     aspect = width / height
-    return SOCIAL_MIN_ASPECT <= aspect <= SOCIAL_MAX_ASPECT
+    if not (SOCIAL_MIN_ASPECT <= aspect <= SOCIAL_MAX_ASPECT):
+        return False
+
+    low_url = unquote((source_url or "")).lower()
+    if any(tok in low_url for tok in PREMADE_GRAPHIC_TOKENS):
+        return True
+
+    return False
+
+
+def is_instagram_ready_graphic(photo: Image.Image, source_url: str | None = None) -> bool:
+    """Return True only if the image is already a finished social graphic."""
+    return _is_premade_graphic(photo, source_url=source_url)
 
 
 def _clean_headline(text: str) -> str:
@@ -371,11 +370,10 @@ def generate_news_graphic(
 
     if photo is not None:
         aspect = photo.width / photo.height if photo.height else 0.0
-        cutout = _looks_like_cutout(photo)
-        ready = is_instagram_ready_graphic(photo)
+        ready = is_instagram_ready_graphic(photo, source_url=image_url)
         print(
             f"Graphic check: size={photo.width}x{photo.height}, "
-            f"aspect={aspect:.3f}, cutout={cutout}, suitable_for_social={ready}"
+            f"aspect={aspect:.3f}, suitable_for_social={ready}"
         )
         if ready:
             print(
