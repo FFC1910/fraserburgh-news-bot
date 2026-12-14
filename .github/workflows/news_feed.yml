@@ -9,6 +9,10 @@ on:
       seed_existing:
         description: "Seed existing website articles into state/posted_articles.json"
         type: boolean
+        default: false
+      dry_run:
+        description: "Run without updating state or publishing live posts"
+        type: boolean
         default: true
 
 permissions:
@@ -45,3 +49,10 @@ jobs:
           git add state/posted_articles.json
           git diff --staged --quiet || git commit -m "Seed existing posted articles"
           git push
+
+      - name: Publish news items
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.seed_existing) }}
+        env:
+          PYTHONPATH: scripts
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
+        run: python scripts/publish_news.py
