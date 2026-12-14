@@ -4,7 +4,7 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -54,7 +54,6 @@ def discover_news_urls(html: str, limit: int = 500) -> list[str]:
         if parsed.netloc and "thebroch.online" not in parsed.netloc:
             continue
         path = parsed.path.rstrip("/")
-        # Individual news items live under /news/<id>/<slug>
         if re.match(r"^/news/\d+/[^/]+$", path):
             clean = f"https://www.thebroch.online{path}"
             if clean not in seen:
@@ -64,6 +63,19 @@ def discover_news_urls(html: str, limit: int = 500) -> list[str]:
                     break
 
     return found
+
+
+def _resolve_broch_asset_url(raw: str, page_url: str) -> str:
+    cleaned = raw.strip()
+    if cleaned.startswith(("http://", "https://")):
+        resolved = cleaned
+    elif cleaned.startswith("/"):
+        resolved = urljoin(BASE_URL, cleaned)
+    elif cleaned.startswith(("img/", "images/", "media/", "uploads/")):
+        resolved = urljoin(f"{BASE_URL}/", cleaned)
+    else:
+        resolved = urljoin(page_url, cleaned)
+    return quote(resolved, safe=":/%?&=#@!$'()*+,;")
 
 
 def _extract_image_from_soup(soup: BeautifulSoup, page_url: str) -> str | None:
@@ -76,29 +88,34 @@ def _extract_image_from_soup(soup: BeautifulSoup, page_url: str) -> str | None:
                 raw = (img.get(attr) or "").strip()
                 if not raw or raw.startswith("data:"):
                     continue
-                resolved = urljoin(page_url, raw)
+                resolved = _resolve_broch_asset_url(raw, page_url)
                 low = resolved.lower()
                 if any(
                     bad in low
                     for bad in (
+                        "ffc%20logo",
+                        "ffc logo",
+                        "ffc-logo",
+                        "ffc_logo",
+                        "/images/",
                         "sponsor",
                         "score-logo",
                         "score_logo",
                         "favicon",
                         "apple-touch-icon",
                         "sprite",
+                        "team-group",
                     )
                 ):
                     continue
                 if resolved not in candidates:
                     candidates.append(resolved)
 
-        # Check inline background-image styles just in case cards use CSS backgrounds
         for el in scope.select("[style*='background']"):
             style = el.get("style") or ""
             match = re.search(r"url\(['\"]?([^'\")]+)['\"]?\)", style, re.IGNORECASE)
             if match:
-                resolved = urljoin(page_url, match.group(1).strip())
+                resolved = _resolve_broch_asset_url(match.group(1).strip(), page_url)
                 if resolved not in candidates:
                     candidates.append(resolved)
 
