@@ -61,3 +61,11 @@ jobs:
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
           ARTICLE_URL_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && inputs.test_article_url || '' }}
         run: python scripts/publish_news.py
+
+      - name: Upload generated graphics
+        if: always() && !(github.event_name == 'workflow_dispatch' && inputs.seed_existing)
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-news-graphics
+          path: output/*.png
+          if-no-files-found: ignore
