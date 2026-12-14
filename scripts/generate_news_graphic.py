@@ -4,25 +4,28 @@ import io
 import os
 import re
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 CANVAS_SIZE = (1080, 1350)
 FRAME_PATH = Path("assets/news_frame.png")
+CREST_PATH = Path("assets/Fraserburgh.png")
 FONT_PATH = Path("assets/Montserrat-ExtraBold.ttf")
 OUTPUT_DIR = Path("output")
 
-# Cleanly below CLUB NEWS and well above the headline & footer
-PHOTO_BOX = (80, 395, 1000, 875)  # 920 x 480
+# Portrait frame placed cleanly below CLUB NEWS and above the headline
+PHOTO_BOX = (230, 435, 850, 975)  # 620 x 540 (portrait)
 PHOTO_BORDER_WIDTH = 4
 PHOTO_RADIUS = 16
 
-# Headline zone below the photo and above the lower sponsor footer
-HEADLINE_BOX = (80, 905, 1000, 1175)  # 920 x 270
-HEADLINE_MAX_LINES = 3
-HEADLINE_MAX_FONT = 62
-HEADLINE_MIN_FONT = 36
+# Wide single-line-first headline zone below the portrait frame
+HEADLINE_BOX = (40, 1000, 1040, 1175)  # 1000 x 175
+HEADLINE_MAX_LINES = 2
+HEADLINE_MAX_FONT = 64
+HEADLINE_SINGLE_LINE_MIN_FONT = 38
+HEADLINE_MIN_FONT = 32
 
 # Thresholds for detecting pre-made Instagram-ready graphics (e.g. 4:5 or 1:1)
 IG_MIN_WIDTH = 800
@@ -31,8 +34,11 @@ IG_MAX_ASPECT = 1.05
 
 HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (compatible; FraserburghFCNewsBot/1.0; +https://thebroch.online)"
-    )
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://www.thebroch.online/",
 }
 
 
@@ -57,14 +63,53 @@ def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
 
 
 def _download_image(url: str, timeout: int = 20) -> Image.Image | None:
+    safe_url = quote(url.strip(), safe=":/?#[]@!$&'()*+,;=-._~%")
+    print(f"Downloading article image: {safe_url}")
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=timeout)
+        resp = requests.get(
+            safe_url,
+            headers=HEADERS,
+            timeout=timeout,
+            allow_redirects=True,
+        )
         resp.raise_for_status()
         img = Image.open(io.BytesIO(resp.content))
         img = ImageOps.exif_transpose(img)
-        return img.convert("RGB")
-    except Exception:
+        rgb = img.convert("RGB")
+        print(f"Downloaded image successfully: {rgb.width}x{rgb.height}")
+        return rgb
+    except Exception as exc:
+        print(f"Failed to download image '{safe_url}': {exc}")
         return None
+
+
+def _build_fallback_photo(w: int, h: int) -> Image.Image:
+    card = Image.new("RGBA", (w, h), (22, 24, 28, 255))
+
+    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    glow_draw = ImageDraw.Draw(glow)
+    glow_draw.ellipse(
+        (int(w * 0.12), int(h * 0.12), int(w * 0.88), int(h * 0.88)),
+        fill=(255, 255, 255, 22),
+    )
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=36))
+    card.alpha_composite(glow)
+
+    if CREST_PATH.exists():
+        try:
+            crest = Image.open(CREST_PATH).convert("RGBA")
+            bbox = crest.getbbox()
+            if bbox:
+                crest = crest.crop(bbox)
+            max_crest_w = int(w * 0.72)
+            max_crest_h = int(h * 0.72)
+            crest.thumbnail((max_crest_w, max_crest_h), Image.Resampling.LANCZOS)
+            cx = (w - crest.width) // 2
+            cy = (h - crest.height) // 2
+            card.alpha_composite(crest, dest=(cx, cy))
+        except Exception as exc:
+            print(f"Failed to render crest fallback: {exc}")
+    return card
 
 
 def _draw_rounded_photo(
@@ -96,7 +141,7 @@ def _draw_rounded_photo(
             centering=(0.5, 0.12),
         ).convert("RGBA")
     else:
-        fitted = Image.new("RGBA", (w, h), (28, 30, 34, 255))
+        fitted = _build_fallback_photo(w, h)
 
     mask = Image.new("L", (w, h), 0)
     mask_draw = ImageDraw.Draw(mask)
@@ -127,7 +172,15 @@ def _wrap_headline(
         font = _load_font(HEADLINE_MAX_FONT)
         return ["CLUB NEWS"], font, 16
 
-    for font_size in range(HEADLINE_MAX_FONT, HEADLINE_MIN_FONT - 1, -2):
+    for font_size in range(HEADLINE_MAX_FONT, HEADLINE_SINGLE_LINE_MIN_FONT - 1, -1):
+        font = _load_font(font_size)
+        bbox = draw.textbbox((0, 0), text, font=font)
+        line_w = bbox[2] - bbox[0]
+        line_h = bbox[3] - bbox[1]
+        if line_w <= max_width and line_h <= max_height:
+            return [text], font, 0
+
+    for font_size in range(HEADLINE_MAX_FONT, HEADLINE_MIN_FONT - 1, -1):
         font = _load_font(font_size)
         line_spacing = max(10, int(font_size * 0.22))
         lines: list[str] = []
@@ -146,8 +199,7 @@ def _wrap_headline(
         if current:
             lines.append(current)
 
-        reconstructed = " ".join(lines)
-        if len(lines) <= max_lines and reconstructed == text:
+        if len(lines) <= max_lines and " ".join(lines) == text:
             line_heights = [
                 draw.textbbox((0, 0), line, font=font)[3]
                 - draw.textbbox((0, 0), line, font=font)[1]
@@ -218,6 +270,10 @@ def _draw_headline(
 
     temp_draw = ImageDraw.Draw(canvas)
     lines, font, line_spacing = _wrap_headline(temp_draw, text, max_width, max_height)
+    print(
+        f"Headline lines={len(lines)} font_size={getattr(font, 'size', 'default')} "
+        f"box={box}"
+    )
 
     metrics = []
     for line in lines:
@@ -229,13 +285,13 @@ def _draw_headline(
     total_height = sum(m[2] for m in metrics) + line_spacing * max(0, len(metrics) - 1)
     start_y = y0 + max(0, (max_height - total_height) // 2)
 
-    pad_x = 24
-    pad_y = 14
+    pad_x = 28
+    pad_y = 12
     max_line_w = max((m[1] for m in metrics), default=0)
-    bg_left = max(40, (1080 - max_line_w) // 2 - pad_x)
-    bg_right = min(1040, (1080 + max_line_w) // 2 + pad_x)
-    bg_top = max(y0 - 8, start_y - pad_y)
-    bg_bottom = min(y1 + 8, start_y + total_height + pad_y)
+    bg_left = max(24, (1080 - max_line_w) // 2 - pad_x)
+    bg_right = min(1056, (1080 + max_line_w) // 2 + pad_x)
+    bg_top = max(y0 - 6, start_y - pad_y)
+    bg_bottom = min(y1 + 6, start_y + total_height + pad_y)
 
     backing = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     backing_draw = ImageDraw.Draw(backing)
@@ -285,6 +341,7 @@ def generate_news_graphic(
     if not FRAME_PATH.exists():
         raise FileNotFoundError(f"Missing template frame: {FRAME_PATH}")
 
+    print(f"Rendering template graphic with PHOTO_BOX={PHOTO_BOX}")
     frame = Image.open(FRAME_PATH).convert("RGBA")
     if frame.size != CANVAS_SIZE:
         frame = frame.resize(CANVAS_SIZE, Image.Resampling.LANCZOS)
@@ -300,7 +357,7 @@ def generate_news_graphic(
 if __name__ == "__main__":
     sample_headline = os.getenv(
         "TEST_HEADLINE",
-        "BROCH SIGN MIDFIELDER AHEAD OF WEEKEND CLASH",
+        "DEBUT FOR AARON FRASER",
     )
     sample_img = os.getenv("TEST_IMAGE_URL") or None
     out = generate_news_graphic(sample_headline, image_url=sample_img)
