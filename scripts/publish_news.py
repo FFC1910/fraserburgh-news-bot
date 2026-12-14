@@ -177,23 +177,54 @@ def _normalize_article(raw: Any, fallback_url: str = "") -> dict[str, Any]:
     }
 
 
+def _extract_img_url(img_el: Any, base_url: str) -> str | None:
+    for attr in ("src", "data-src", "data-lazy-src", "data-original"):
+        val = (img_el.get(attr) or "").strip()
+        if val and not val.startswith("data:"):
+            return urljoin(base_url, val)
+    return None
+
+
+def _is_chrome_or_sponsor_image(url: str, img_el: Any) -> bool:
+    low = url.lower()
+    if (
+        "/news/" not in low
+        and "/media/" not in low
+        and "/uploads/" not in low
+        and "/images/" not in low
+    ):
+        if any(
+            token in low
+            for token in ("sponsor", "score", "header", "banner", "nav", "icon", "favicon")
+        ):
+            return True
+    alt = (img_el.get("alt") or "").lower()
+    if any(token in alt for token in ("sponsor", "logo", "header", "banner")):
+        return True
+    return False
+
+
 def _scrape_single_article(article_url: str) -> dict[str, Any]:
     resp = requests.get(article_url, headers=HEADERS, timeout=20)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
 
     container = soup.select_one("#ListPageContent") or soup
-    caption_el = container.select_one(".headercaption")
+    caption_el = container.select_one(".headercaption") or soup.select_one(".headercaption")
     published_date = caption_el.get_text(" ", strip=True) if caption_el else ""
 
     headline = ""
-    for selector in ("h1", "h2", ".news-title", ".article-title", "strong", "b"):
-        el = container.select_one(selector)
-        if el:
-            txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
-            if txt and txt.lower() not in {"edit", "view", "club news"}:
-                headline = txt
+    for scope in (container, soup):
+        for selector in ("h1", "h2", ".news-title", ".article-title", "strong", "b"):
+            for el in scope.select(selector):
+                txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+                if txt and txt.lower() not in {"edit", "view", "club news", "back the broch"}:
+                    headline = txt
+                    break
+            if headline:
                 break
+        if headline:
+            break
 
     if not headline:
         slug_match = re.search(r"/news/\d+/([^/?#]+)", article_url)
@@ -209,18 +240,25 @@ def _scrape_single_article(article_url: str) -> dict[str, Any]:
         for p in paragraphs
         if p
         and p.lower() not in {"edit", "view"}
-        and not p.lower().startswith("sunday ")
-        and not p.lower().startswith("monday ")
-        and not p.lower().startswith("tuesday ")
-        and not p.lower().startswith("wednesday ")
-        and not p.lower().startswith("thursday ")
-        and not p.lower().startswith("friday ")
-        and not p.lower().startswith("saturday ")
+        and not re.match(
+            r"^(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b",
+            p.lower(),
+        )
     ]
     summary = paragraphs[0] if paragraphs else ""
 
-    img_el = container.select_one("img[src]")
-    image_url = urljoin(article_url, img_el["src"]) if img_el and img_el.get("src") else None
+    candidate_urls: list[str] = []
+    for scope in (container, soup):
+        for img_el in scope.select("img"):
+            resolved = _extract_img_url(img_el, article_url)
+            if not resolved or resolved in candidate_urls:
+                continue
+            if _is_chrome_or_sponsor_image(resolved, img_el):
+                continue
+            candidate_urls.append(resolved)
+
+    print(f"Scraped candidate image URLs for {article_url}: {candidate_urls}")
+    image_url = candidate_urls[0] if candidate_urls else None
 
     return _normalize_article(
         {
@@ -315,6 +353,7 @@ def main() -> None:
 
         print(f"Prepared article: id={article_id} url={article_url}")
         print(f"Headline: {headline}")
+        print(f"Image URL: {image_url}")
         if published_date:
             print(f"Published date: {published_date}")
         print(f"Graphic path: {generated}")
