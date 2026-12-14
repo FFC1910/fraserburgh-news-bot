@@ -142,7 +142,9 @@ def discover_news_urls(html: str, limit: int = 20) -> list[str]:
     return urls
 
 
-def _extract_headline_and_summary(soup: BeautifulSoup, fallback_title: str = "") -> tuple[str, str]:
+def _extract_headline_and_summary(
+    soup: BeautifulSoup, fallback_title: str = ""
+) -> tuple[str, str]:
     headline = ""
     container = soup.select_one("#ListPageContent") or soup
 
@@ -175,13 +177,20 @@ def _extract_headline_and_summary(soup: BeautifulSoup, fallback_title: str = "")
 
 
 def _extract_candidate_image(soup: BeautifulSoup, page_url: str) -> str | None:
-    container = soup.select_one("#ListPageContent .panel-body") or soup.select_one("#ListPageContent") or soup
+    container = (
+        soup.select_one("#ListPageContent .panel-body")
+        or soup.select_one("#ListPageContent")
+        or soup
+    )
     for img in container.find_all("img", src=True):
         src = img["src"].strip()
         if not src:
             continue
         low = src.lower()
-        if any(skip in low for skip in ("teamexpertsmall", "statcounter", "pixel", "spacer")):
+        if any(
+            skip in low
+            for skip in ("teamexpertsmall", "statcounter", "pixel", "spacer")
+        ):
             continue
         return urljoin(page_url, src)
     return None
@@ -217,7 +226,11 @@ def load_posted_state(state_path: Path = STATE_FILE) -> tuple[set[str], set[str]
         return known_ids, known_urls
 
     raw: Any = json.loads(state_path.read_text(encoding="utf-8"))
-    entries = raw.get("posted", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    entries = (
+        raw.get("posted", [])
+        if isinstance(raw, dict)
+        else (raw if isinstance(raw, list) else [])
+    )
 
     for item in entries:
         if isinstance(item, dict):
@@ -235,8 +248,18 @@ def get_new_articles(
     state_path: Path = STATE_FILE,
     limit: int = 10,
     cutoff: date = MIN_PUBLISH_DATE,
+    article_url_override: str | None = None,
 ) -> list[NewsArticle]:
     known_ids, known_urls = load_posted_state(state_path)
+
+    if article_url_override and article_url_override.strip():
+        override_url = article_url_override.strip().rstrip("/")
+        final_url, article_html = fetch_html(override_url)
+        if should_skip_for_cutoff(article_html, url=final_url, cutoff=cutoff):
+            return []
+        article = parse_article(final_url, html=article_html)
+        return [article]
+
     index_url, index_html = fetch_html(NEWS_INDEX_URL)
     candidate_urls = discover_news_urls(index_html, limit=limit * 2)
 
