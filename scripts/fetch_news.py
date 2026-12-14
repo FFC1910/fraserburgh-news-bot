@@ -78,6 +78,21 @@ def _resolve_broch_asset_url(raw: str, page_url: str) -> str:
     return quote(resolved, safe=":/%?&=#@!$'()*+,;")
 
 
+def _url_exists(url: str) -> bool:
+    try:
+        resp = requests.head(url, headers=HEADERS, timeout=10, allow_redirects=True)
+        if resp.status_code == 200:
+            return True
+        if resp.status_code in (403, 405):
+            get_resp = requests.get(url, headers=HEADERS, timeout=10, stream=True)
+            ok = get_resp.status_code == 200
+            get_resp.close()
+            return ok
+    except Exception:
+        return False
+    return False
+
+
 def _extract_image_from_soup(soup: BeautifulSoup, page_url: str) -> str | None:
     container = soup.select_one("#ListPageContent") or soup
     candidates: list[str] = []
@@ -119,8 +134,24 @@ def _extract_image_from_soup(soup: BeautifulSoup, page_url: str) -> str | None:
                 if resolved not in candidates:
                     candidates.append(resolved)
 
-    print(f"fetch_news image candidates for {page_url}: {candidates}")
-    return candidates[0] if candidates else None
+    # Prefer full-size images over /tn/ thumbnails when both are available
+    expanded: list[str] = []
+    for u in candidates:
+        if "/tn/" in u.lower():
+            full_candidate = re.sub(r"/tn/", "/", u, flags=re.IGNORECASE)
+            if (
+                full_candidate not in candidates
+                and full_candidate not in expanded
+                and _url_exists(full_candidate)
+            ):
+                expanded.append(full_candidate)
+        if u not in expanded:
+            expanded.append(u)
+
+    expanded.sort(key=lambda u: "/tn/" in u.lower())
+
+    print(f"fetch_news image candidates for {page_url}: {expanded}")
+    return expanded[0] if expanded else None
 
 
 def _parse_date_text(text: str) -> datetime | None:
