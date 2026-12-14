@@ -75,7 +75,11 @@ def main() -> None:
 
     for article in articles:
         output_path = OUTPUT_DIR / f"{article.article_id}.png"
-        graphic_path = generate_news_graphic(article, output_path=output_path)
+        graphic_path = generate_news_graphic(
+            article.headline,
+            image_url=article.image_url,
+            output_path=output_path,
+        )
         caption = build_caption(article)
 
         print(f"Prepared article: id={article.article_id} url={article.url}")
