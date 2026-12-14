@@ -36,7 +36,7 @@ def to_unicode_bold(text: str) -> str:
 
 
 def build_caption(article: NewsArticle) -> str:
-    """Format caption with plain headline, bold headline + first sentence, and first-comment note."""
+    """Format caption with plain headline, first sentence, and first-comment note."""
     headline = re.sub(r"\s+", " ", (article.headline or "")).strip()
     first_sentence = re.sub(r"\s+", " ", (article.summary or "")).strip()
 
@@ -44,14 +44,11 @@ def build_caption(article: NewsArticle) -> str:
     first_sentence = re.sub(r"#\S+", "", first_sentence).strip()
     first_sentence = re.sub(r"\s+", " ", first_sentence).strip()
 
-    bold_headline = to_unicode_bold(headline)
-
+    lines = [headline]
     if first_sentence and first_sentence.lower() != headline.lower():
-        lead_line = f"{bold_headline} {first_sentence}".strip()
-    else:
-        lead_line = bold_headline
-
-    return f"{headline}\n{lead_line}\nLink to news item in first comment".strip()
+        lines.append(first_sentence)
+    lines.append("Link to news item in first comment...")
+    return "\n".join(lines).strip()
 
 
 def upload_to_r2(local_path: Path, object_key: str) -> str:
