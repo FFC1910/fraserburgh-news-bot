@@ -1,6 +1,6 @@
 name: News Feed Bot
 
-xxxon:
+on:
   schedule:
     # Check every 30 minutes between 07:00 and 22:00 UTC
     - cron: "*/30 7-22 * * *"
