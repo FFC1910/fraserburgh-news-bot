@@ -4,32 +4,30 @@ import io
 import os
 import re
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import urljoin, urlparse
 
 import requests
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-CANVAS_SIZE = (1080, 1350)
-FRAME_PATH = Path("assets/news_frame.png")
-CREST_PATH = Path("assets/Fraserburgh.png")
-FONT_PATH = Path("assets/Montserrat-ExtraBold.ttf")
-OUTPUT_DIR = Path("output")
+BASE_DIR = Path(__file__).resolve().parent.parent
+ASSETS_DIR = BASE_DIR / "assets"
+OUTPUT_DIR = BASE_DIR / "output"
 
-# Portrait frame placed cleanly below CLUB NEWS and above the headline
-PHOTO_BOX = (230, 435, 850, 975)  # 620 x 540 (portrait)
-PHOTO_BORDER_WIDTH = 4
-PHOTO_RADIUS = 16
+FRAME_PATH = ASSETS_DIR / "news_frame.png"
+CREST_PATH = ASSETS_DIR / "Fraserburgh.png"
+FONT_PATH = ASSETS_DIR / "Montserrat-ExtraBold.ttf"
 
-# Wide single-line-first headline zone below the portrait frame
-HEADLINE_BOX = (40, 1000, 1040, 1175)  # 1000 x 175
-HEADLINE_MAX_LINES = 2
-HEADLINE_MAX_FONT = 64
-HEADLINE_SINGLE_LINE_MIN_FONT = 38
-HEADLINE_MIN_FONT = 32
+CANVAS_WIDTH = 1080
+CANVAS_HEIGHT = 1350
 
-# Size & aspect thresholds for Instagram-suitable graphics (4:5 portrait or 1:1 square)
 MIN_POSTER_WIDTH = 1000
 MIN_POSTER_HEIGHT = 1000
+
+PHOTO_BOX = (230, 435, 850, 975)
+HEADLINE_BOX = (40, 1000, 1040, 1175)
+
+HEADLINE_COLOR = (255, 255, 255)
+CREST_GLOW_COLOR = (255, 255, 255, 70)
 
 HEADERS = {
     "User-Agent": (
@@ -37,25 +35,113 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     ),
-    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
     "Referer": "https://www.thebroch.online/",
 }
 
 
-def is_instagram_ready_graphic(photo: Image.Image) -> bool:
-    """Return True if dimensions and aspect match an Instagram-suitable graphic (4:5 or 1:1)."""
-    width, height = photo.size
+def _clean_headline(text: str | None) -> str:
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = getattr(text, "headline", str(text))
+    cleaned = re.sub(r"\s+", " ", text or "").strip()
+    return cleaned
+
+
+def _is_suitable_instagram_poster(img: Image.Image) -> bool:
+    width, height = img.size
     if width < MIN_POSTER_WIDTH or height < MIN_POSTER_HEIGHT or height <= 0:
         return False
-    aspect = width / height
-    is_4_5 = 0.75 <= aspect <= 0.85
-    is_1_1 = 0.95 <= aspect <= 1.05
-    return is_4_5 or is_1_1
+    ratio = width / height
+    is_portrait_4_5 = 0.75 <= ratio <= 0.85
+    is_square_1_1 = 0.95 <= ratio <= 1.05
+    return is_portrait_4_5 or is_square_1_1
 
 
-def _clean_headline(text: str) -> str:
-    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
-    return cleaned.upper()
+def _load_image_from_source(source: str | Path | None) -> Image.Image | None:
+    if not source:
+        return None
+
+    if isinstance(source, Path):
+        if not source.exists():
+            return None
+        with Image.open(source) as im:
+            return im.convert("RGBA")
+
+    raw = str(source).strip()
+    if not raw:
+        return None
+
+    local_candidate = Path(raw)
+    if local_candidate.exists() and local_candidate.is_file():
+        with Image.open(local_candidate) as im:
+            return im.convert("RGBA")
+
+    parsed = urlparse(raw)
+    if parsed.scheme in {"http", "https"}:
+        full_url = urljoin("https://www.thebroch.online/", raw)
+        try:
+            resp = requests.get(full_url, headers=HEADERS, timeout=20)
+            resp.raise_for_status()
+            with Image.open(io.BytesIO(resp.content)) as im:
+                return im.convert("RGBA")
+        except Exception as exc:
+            print(f"Failed to download image '{full_url}': {exc}")
+            return None
+
+    return None
+
+
+def _fit_cover(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    src_w, src_h = img.size
+    if src_w <= 0 or src_h <= 0:
+        return Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    scale = max(target_w / src_w, target_h / src_h)
+    new_w = max(1, int(round(src_w * scale)))
+    new_h = max(1, int(round(src_h * scale)))
+    resized = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    left = max(0, (new_w - target_w) // 2)
+    top = max(0, (new_h - target_h) // 2)
+    return resized.crop((left, top, left + target_w, top + target_h))
+
+
+def _render_crest_fallback(target_w: int, target_h: int) -> Image.Image:
+    box_canvas = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    if not CREST_PATH.exists():
+        return box_canvas
+
+    with Image.open(CREST_PATH) as crest_raw:
+        crest = crest_raw.convert("RGBA")
+
+    scale = min((target_w * 0.72) / crest.width, (target_h * 0.72) / crest.height)
+    crest_w = max(1, int(round(crest.width * scale)))
+    crest_h = max(1, int(round(crest.height * scale)))
+    crest_resized = crest.resize((crest_w, crest_h), Image.Resampling.LANCZOS)
+
+    glow_pad = max(30, int(max(crest_w, crest_h) * 0.25))
+    glow_layer = Image.new(
+        "RGBA", (crest_w + glow_pad * 2, crest_h + glow_pad * 2), (0, 0, 0, 0)
+    )
+    glow_draw = ImageDraw.Draw(glow_layer)
+    glow_draw.ellipse(
+        (
+            glow_pad // 2,
+            glow_pad // 2,
+            glow_layer.width - glow_pad // 2,
+            glow_layer.height - glow_pad // 2,
+        ),
+        fill=CREST_GLOW_COLOR,
+    )
+    glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(radius=max(18, glow_pad // 2)))
+
+    glow_x = (target_w - glow_layer.width) // 2
+    glow_y = (target_h - glow_layer.height) // 2
+    box_canvas.alpha_composite(glow_layer, (glow_x, glow_y))
+
+    crest_x = (target_w - crest_w) // 2
+    crest_y = (target_h - crest_h) // 2
+    box_canvas.alpha_composite(crest_resized, (crest_x, crest_y))
+    return box_canvas
 
 
 def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -64,211 +150,24 @@ def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
-def _download_image(url: str, timeout: int = 20) -> Image.Image | None:
-    safe_url = quote(url.strip(), safe=":/?#[]@!$&'()*+,;=-._~%")
-    print(f"Downloading article image: {safe_url}")
-    try:
-        resp = requests.get(
-            safe_url,
-            headers=HEADERS,
-            timeout=timeout,
-            allow_redirects=True,
-        )
-        resp.raise_for_status()
-        content_type = (resp.headers.get("Content-Type") or "").lower()
-        if "text/html" in content_type:
-            print(
-                f"Skipping image URL '{safe_url}': "
-                f"server returned HTML instead of image"
-            )
-            return None
-        img = Image.open(io.BytesIO(resp.content))
-        img = ImageOps.exif_transpose(img)
-        rgb = img.convert("RGB")
-        aspect = rgb.width / rgb.height if rgb.height else 0.0
-        print(
-            f"Downloaded image successfully: {rgb.width}x{rgb.height} "
-            f"(aspect={aspect:.3f})"
-        )
-        return rgb
-    except Exception as exc:
-        print(f"Failed to download image '{safe_url}': {exc}")
-        return None
-
-
-def _build_fallback_photo(w: int, h: int) -> Image.Image:
-    card = Image.new("RGBA", (w, h), (22, 24, 28, 255))
-
-    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    glow_draw = ImageDraw.Draw(glow)
-    glow_draw.ellipse(
-        (int(w * 0.12), int(h * 0.12), int(w * 0.88), int(h * 0.88)),
-        fill=(255, 255, 255, 22),
-    )
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=36))
-    card.alpha_composite(glow)
-
-    if CREST_PATH.exists():
-        try:
-            crest = Image.open(CREST_PATH).convert("RGBA")
-            bbox = crest.getbbox()
-            if bbox:
-                crest = crest.crop(bbox)
-            max_crest_w = int(w * 0.72)
-            max_crest_h = int(h * 0.72)
-            crest.thumbnail((max_crest_w, max_crest_h), Image.Resampling.LANCZOS)
-            cx = (w - crest.width) // 2
-            cy = (h - crest.height) // 2
-            card.alpha_composite(crest, dest=(cx, cy))
-        except Exception as exc:
-            print(f"Failed to render crest fallback: {exc}")
-    return card
-
-
-def _draw_rounded_photo(
-    canvas: Image.Image,
-    photo: Image.Image | None,
-    box: tuple[int, int, int, int],
-    radius: int = PHOTO_RADIUS,
-    border_width: int = PHOTO_BORDER_WIDTH,
-) -> None:
-    x0, y0, x1, y1 = box
-    w = x1 - x0
-    h = y1 - y0
-
-    shadow_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    shadow_draw = ImageDraw.Draw(shadow_layer)
-    shadow_draw.rounded_rectangle(
-        (x0 - 4, y0 + 4, x1 + 4, y1 + 12),
-        radius=radius + 2,
-        fill=(0, 0, 0, 175),
-    )
-    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=12))
-    canvas.alpha_composite(shadow_layer)
-
-    if photo is not None:
-        fitted = ImageOps.fit(
-            photo,
-            (w, h),
-            method=Image.Resampling.LANCZOS,
-            centering=(0.5, 0.12),
-        ).convert("RGBA")
-    else:
-        fitted = _build_fallback_photo(w, h)
-
-    mask = Image.new("L", (w, h), 0)
-    mask_draw = ImageDraw.Draw(mask)
-    mask_draw.rounded_rectangle((0, 0, w, h), radius=radius, fill=255)
-
-    rounded_photo = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    rounded_photo.paste(fitted, (0, 0), mask=mask)
-    canvas.alpha_composite(rounded_photo, dest=(x0, y0))
-
-    overlay = ImageDraw.Draw(canvas)
-    overlay.rounded_rectangle(
-        (x0, y0, x1, y1),
-        radius=radius,
-        outline=(255, 255, 255, 220),
-        width=border_width,
-    )
-
-
 def _wrap_headline(
-    draw: ImageDraw.ImageDraw,
-    text: str,
-    max_width: int,
-    max_height: int,
-    max_lines: int = HEADLINE_MAX_LINES,
-) -> tuple[list[str], ImageFont.FreeTypeFont | ImageFont.ImageFont, int]:
+    draw: ImageDraw.ImageDraw, text: str, max_width: int, font: ImageFont.ImageFont
+) -> list[str]:
     words = text.split()
     if not words:
-        font = _load_font(HEADLINE_MAX_FONT)
-        return ["CLUB NEWS"], font, 16
-
-    for font_size in range(HEADLINE_MAX_FONT, HEADLINE_SINGLE_LINE_MIN_FONT - 1, -1):
-        font = _load_font(font_size)
-        bbox = draw.textbbox((0, 0), text, font=font)
-        line_w = bbox[2] - bbox[0]
-        line_h = bbox[3] - bbox[1]
-        if line_w <= max_width and line_h <= max_height:
-            return [text], font, 0
-
-    for font_size in range(HEADLINE_MAX_FONT, HEADLINE_MIN_FONT - 1, -1):
-        font = _load_font(font_size)
-        line_spacing = max(10, int(font_size * 0.22))
-        lines: list[str] = []
-        current = ""
-
-        for word in words:
-            candidate = f"{current} {word}".strip()
-            bbox = draw.textbbox((0, 0), candidate, font=font)
-            if (bbox[2] - bbox[0]) <= max_width:
-                current = candidate
-            else:
-                if current:
-                    lines.append(current)
-                current = word
-
-        if current:
-            lines.append(current)
-
-        if len(lines) <= max_lines and " ".join(lines) == text:
-            line_heights = [
-                draw.textbbox((0, 0), line, font=font)[3]
-                - draw.textbbox((0, 0), line, font=font)[1]
-                for line in lines
-            ]
-            total_h = sum(line_heights) + line_spacing * max(0, len(lines) - 1)
-            if total_h <= max_height:
-                return lines, font, line_spacing
-
-    font = _load_font(HEADLINE_MIN_FONT)
-    line_spacing = max(10, int(HEADLINE_MIN_FONT * 0.22))
-    lines = []
-    current = ""
-    for word in words:
-        candidate = f"{current} {word}".strip()
+        return []
+    lines: list[str] = []
+    current = words[0]
+    for word in words[1:]:
+        candidate = f"{current} {word}"
         bbox = draw.textbbox((0, 0), candidate, font=font)
         if (bbox[2] - bbox[0]) <= max_width:
             current = candidate
         else:
-            if current:
-                lines.append(current)
+            lines.append(current)
             current = word
-            if len(lines) == max_lines:
-                break
-
-    if len(lines) < max_lines and current:
-        lines.append(current)
-
-    if len(lines) > max_lines:
-        lines = lines[:max_lines]
-
-    last = lines[-1]
-    while (
-        last
-        and (
-            draw.textbbox((0, 0), last, font=font)[2]
-            - draw.textbbox((0, 0), last, font=font)[0]
-        )
-        > max_width
-    ):
-        last = last[:-1].rstrip()
-    if last and not last.endswith("…"):
-        trimmed = last
-        while (
-            trimmed
-            and (
-                draw.textbbox((0, 0), f"{trimmed}…", font=font)[2]
-                - draw.textbbox((0, 0), f"{trimmed}…", font=font)[0]
-            )
-            > max_width
-        ):
-            trimmed = trimmed[:-1].rstrip()
-        last = f"{trimmed}…" if trimmed else "…"
-    lines[-1] = last
-
-    return lines, font, line_spacing
+    lines.append(current)
+    return lines
 
 
 def _draw_headline(
@@ -276,109 +175,106 @@ def _draw_headline(
     headline: str,
     box: tuple[int, int, int, int] = HEADLINE_BOX,
 ) -> None:
-    x0, y0, x1, y1 = box
-    max_width = x1 - x0
-    max_height = y1 - y0
     text = _clean_headline(headline)
+    if not text:
+        return
 
-    temp_draw = ImageDraw.Draw(canvas)
-    lines, font, line_spacing = _wrap_headline(temp_draw, text, max_width, max_height)
-    print(
-        f"Headline lines={len(lines)} font_size={getattr(font, 'size', 'default')} "
-        f"box={box}"
-    )
+    left, top, right, bottom = box
+    box_w = right - left
+    box_h = bottom - top
+    draw = ImageDraw.Draw(canvas)
 
+    chosen_font = _load_font(64)
+    chosen_lines = _wrap_headline(draw, text, box_w, chosen_font)
+
+    for font_size in range(68, 25, -2):
+        font = _load_font(font_size)
+        lines = _wrap_headline(draw, text, box_w, font)
+        if len(lines) > 3:
+            continue
+        line_spacing = max(6, int(font_size * 0.2))
+        line_heights: list[int] = []
+        max_line_w = 0
+        for line in lines:
+            bbox = draw.textbbox((0, 0), line, font=font)
+            max_line_w = max(max_line_w, bbox[2] - bbox[0])
+            line_heights.append(bbox[3] - bbox[1])
+        total_h = sum(line_heights) + line_spacing * max(0, len(lines) - 1)
+        if max_line_w <= box_w and total_h <= box_h:
+            chosen_font = font
+            chosen_lines = lines
+            break
+
+    line_spacing = max(6, int(getattr(chosen_font, "size", 36) * 0.2))
     metrics = []
-    for line in lines:
-        bbox = temp_draw.textbbox((0, 0), line, font=font)
+    for line in chosen_lines:
+        bbox = draw.textbbox((0, 0), line, font=chosen_font)
         w = bbox[2] - bbox[0]
         h = bbox[3] - bbox[1]
         metrics.append((line, w, h, bbox[0], bbox[1]))
 
     total_height = sum(m[2] for m in metrics) + line_spacing * max(0, len(metrics) - 1)
-    start_y = y0 + max(0, (max_height - total_height) // 2)
+    y_cursor = top + max(0, (box_h - total_height) // 2)
 
-    pad_x = 28
-    pad_y = 12
-    max_line_w = max((m[1] for m in metrics), default=0)
-    bg_left = max(24, (1080 - max_line_w) // 2 - pad_x)
-    bg_right = min(1056, (1080 + max_line_w) // 2 + pad_x)
-    bg_top = max(y0 - 6, start_y - pad_y)
-    bg_bottom = min(y1 + 6, start_y + total_height + pad_y)
-
-    backing = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-    backing_draw = ImageDraw.Draw(backing)
-    backing_draw.rounded_rectangle(
-        (bg_left, bg_top, bg_right, bg_bottom),
-        radius=14,
-        fill=(12, 13, 16, 170),
-    )
-    canvas.alpha_composite(backing)
-
-    draw = ImageDraw.Draw(canvas)
-    cur_y = start_y
-    stroke_w = max(2, int(getattr(font, "size", 48) * 0.05))
-
-    for line, w, h, bx0, by0 in metrics:
-        draw_x = (1080 - w) // 2 - bx0
-        draw_y = cur_y - by0
+    for line, w, h, off_x, off_y in metrics:
+        x_cursor = left + max(0, (box_w - w) // 2) - off_x
         draw.text(
-            (draw_x, draw_y),
+            (x_cursor, y_cursor - off_y),
             line,
-            font=font,
-            fill=(255, 255, 255, 255),
-            stroke_width=stroke_w,
-            stroke_fill=(10, 10, 12, 230),
+            font=chosen_font,
+            fill=HEADLINE_COLOR,
         )
-        cur_y += h + line_spacing
+        y_cursor += h + line_spacing
 
 
 def generate_news_graphic(
     headline: str,
-    image_url: str | None = None,
-    output_path: Path | None = None,
+    image_url: str | Path | None = None,
+    image_path: str | Path | None = None,
+    output_path: str | Path | None = None,
 ) -> Path:
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    target_path = output_path or (OUTPUT_DIR / "news_preview.png")
+    clean_text = _clean_headline(headline)
+    source_img = _load_image_from_source(image_url if image_url is not None else image_path)
 
-    photo = _download_image(image_url) if image_url else None
+    dest = (
+        Path(output_path)
+        if output_path is not None
+        else OUTPUT_DIR / f"{re.sub(r'[^a-z0-9]+', '-', clean_text.lower()).strip('-') or 'news'}.png"
+    )
+    dest.parent.mkdir(parents=True, exist_ok=True)
 
-    if photo is not None:
-        aspect = photo.width / photo.height if photo.height else 0.0
-        ready = is_instagram_ready_graphic(photo)
-        print(
-            f"Graphic check: size={photo.width}x{photo.height}, "
-            f"aspect={aspect:.3f}, suitable_for_social={ready}"
-        )
-        if ready:
-            print(
-                f"Using existing suitable graphic directly "
-                f"({photo.width}x{photo.height}), skipping news_frame.png"
-            )
-            photo.save(target_path, format="PNG", optimize=True)
-            return target_path
-
-    if not FRAME_PATH.exists():
-        raise FileNotFoundError(f"Missing template frame: {FRAME_PATH}")
+    if source_img is not None and _is_suitable_instagram_poster(source_img):
+        poster = source_img.resize((CANVAS_WIDTH, CANVAS_HEIGHT), Image.Resampling.LANCZOS)
+        poster.convert("RGB").save(dest, format="PNG")
+        return dest
 
     print(f"Rendering template graphic with PHOTO_BOX={PHOTO_BOX}")
-    frame = Image.open(FRAME_PATH).convert("RGBA")
-    if frame.size != CANVAS_SIZE:
-        frame = frame.resize(CANVAS_SIZE, Image.Resampling.LANCZOS)
+    if not FRAME_PATH.exists():
+        raise FileNotFoundError(f"Missing frame template at {FRAME_PATH}")
 
-    _draw_rounded_photo(frame, photo, PHOTO_BOX)
-    _draw_headline(frame, headline, HEADLINE_BOX)
+    with Image.open(FRAME_PATH) as frame_raw:
+        frame = frame_raw.convert("RGBA").resize(
+            (CANVAS_WIDTH, CANVAS_HEIGHT), Image.Resampling.LANCZOS
+        )
 
-    final_img = frame.convert("RGB")
-    final_img.save(target_path, format="PNG", optimize=True)
-    return target_path
+    photo_left, photo_top, photo_right, photo_bottom = PHOTO_BOX
+    photo_w = photo_right - photo_left
+    photo_h = photo_bottom - photo_top
+
+    if source_img is not None:
+        fitted = _fit_cover(source_img, photo_w, photo_h)
+        frame.alpha_composite(fitted, (photo_left, photo_top))
+    else:
+        crest_layer = _render_crest_fallback(photo_w, photo_h)
+        frame.alpha_composite(crest_layer, (photo_left, photo_top))
+
+    _draw_headline(frame, clean_text, HEADLINE_BOX)
+    frame.convert("RGB").save(dest, format="PNG")
+    return dest
 
 
 if __name__ == "__main__":
-    sample_headline = os.getenv(
-        "TEST_HEADLINE",
-        "DEBUT FOR AARON FRASER",
-    )
-    sample_img = os.getenv("TEST_IMAGE_URL") or None
-    out = generate_news_graphic(sample_headline, image_url=sample_img)
-    print(f"Saved graphic to {out}")
+    sample_headline = os.getenv("TEST_HEADLINE", "FIVE HUNDRED FOR FIG")
+    sample_image = os.getenv("TEST_IMAGE_URL") or None
+    out = generate_news_graphic(sample_headline, image_url=sample_image)
+    print(f"Generated graphic: {out}")
