@@ -1,101 +1,83 @@
 from __future__ import annotations
 
-import json
 import os
+import re
 from pathlib import Path
-from typing import Any
+import requests
 
-from fetch_news import STATE_FILE, NewsArticle, get_new_articles
-from generate_news_graphic import generate_news_graphic
-
-OUTPUT_DIR = Path("output")
+GRAPH_API_BASE = "https://graph.facebook.com/v26.0"
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
-    raw = (os.getenv(name) or "").strip().lower()
-    if not raw:
-        return default
-    return raw in {"1", "true", "yes", "on"}
+def build_caption(headline: str, summary: str, article_url: str) -> str:
+    clean_headline = re.sub(r"\s+", " ", (headline or "").strip())
+    clean_summary = re.sub(r"\s+", " ", (summary or "").strip())
+    # Remove any accidental hashtags from headline or summary
+    clean_headline = re.sub(r"#\w+", "", clean_headline).strip()
+    clean_summary = re.sub(r"#\w+", "", clean_summary).strip()
+
+    parts: list[str] = []
+    if clean_headline:
+        parts.append(clean_headline)
+    if clean_summary:
+        parts.append(clean_summary)
+    parts.append("Full story in the first comment / on the website.")
+
+    caption = "\n\n".join(parts)
+    # Final safety guard to ensure zero hashtags
+    caption = re.sub(r"(?m)^#\w+.*\n?", "", caption)
+    caption = re.sub(r"#\w+", "", caption).strip()
+    return caption
 
 
-def build_caption(article: NewsArticle) -> str:
-    lines = [article.headline.strip()]
-    if article.summary.strip():
-        lines.append("")
-        lines.append(article.summary.strip())
-    lines.append("")
-    lines.append("Full story in the first comment / on the website.")
-    lines.append("#FraserburghFC #TheBroch #HighlandLeague")
-    return "\n".join(lines).strip()
+def post_facebook_photo_and_first_comment(
+    image_path: Path,
+    caption: str,
+    article_url: str,
+    page_id: str,
+    page_access_token: str,
+    dry_run: bool = True,
+) -> dict[str, str | None]:
+    print("Caption preview:")
+    print(caption)
+    print(f"Facebook first comment URL: {article_url}")
 
+    if dry_run:
+        print("DRY_RUN enabled: skipping Facebook post and first comment.")
+        return {"post_id": None, "comment_id": None}
 
-def record_posted_article(article: NewsArticle, state_path: Path = STATE_FILE) -> None:
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    if state_path.exists():
-        raw: Any = json.loads(state_path.read_text(encoding="utf-8"))
-    else:
-        raw = {"posted": []}
+    if not page_id or not page_access_token:
+        raise RuntimeError("Missing FB_PAGE_ID or FB_PAGE_ACCESS_TOKEN for live publishing.")
 
-    if isinstance(raw, dict):
-        entries = raw.setdefault("posted", [])
-    else:
-        entries = []
-        raw = {"posted": entries}
-
-    entries.append(
-        {
-            "article_id": article.article_id,
-            "url": article.url,
-            "headline": article.headline,
-            "published_date": article.published_date.isoformat()
-            if article.published_date
-            else None,
-        }
-    )
-    state_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
-
-
-def main() -> None:
-    dry_run = _env_bool("DRY_RUN", default=True)
-    article_url_override = (os.getenv("ARTICLE_URL_OVERRIDE") or "").strip() or None
-    ignore_state = _env_bool("IGNORE_STATE", default=bool(article_url_override))
-    ignore_cutoff = _env_bool("IGNORE_CUTOFF", default=bool(article_url_override))
-
-    articles = get_new_articles(
-        article_url_override=article_url_override,
-        ignore_state=ignore_state,
-        ignore_cutoff=ignore_cutoff,
-    )
-
-    if not articles:
-        print("No new articles found.")
-        return
-
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    for article in articles:
-        output_path = OUTPUT_DIR / f"{article.article_id}.png"
-        graphic_path = generate_news_graphic(
-            article.headline,
-            image_url=article.image_url,
-            output_path=output_path,
+    with image_path.open("rb") as fh:
+        photo_resp = requests.post(
+            f"{GRAPH_API_BASE}/{page_id}/photos",
+            data={
+                "caption": caption,
+                "access_token": page_access_token,
+            },
+            files={"source": (image_path.name, fh, "image/png")},
+            timeout=30,
         )
-        caption = build_caption(article)
+    photo_resp.raise_for_status()
+    photo_data = photo_resp.json()
 
-        print(f"Prepared article: id={article.article_id} url={article.url}")
-        print(f"Headline: {article.headline}")
-        print(f"Published date: {article.published_date}")
-        print(f"Graphic path: {graphic_path}")
-        print(f"Caption preview:\n{caption}")
-        print(f"Link comment URL: {article.url}")
+    # Meta returns either `post_id` ("{page_id}_{post_id}") or `id` (photo node ID)
+    target_post_id = photo_data.get("post_id") or photo_data.get("id")
+    if not target_post_id:
+        raise RuntimeError(f"Unexpected Facebook photo response: {photo_data}")
 
-        if dry_run:
-            print("DRY_RUN enabled: skipping social publishing and state update.")
-            continue
+    comment_resp = requests.post(
+        f"{GRAPH_API_BASE}/{target_post_id}/comments",
+        data={
+            "message": article_url,
+            "access_token": page_access_token,
+        },
+        timeout=30,
+    )
+    comment_resp.raise_for_status()
+    comment_data = comment_resp.json()
 
-        # Live publishing hook (R2 / Meta Graph API) goes here when ready.
-        record_posted_article(article)
-
-
-if __name__ == "__main__":
-    main()
+    return {
+        "post_id": target_post_id,
+        "comment_id": comment_data.get("id"),
+    }
