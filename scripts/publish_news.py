@@ -1,20 +1,31 @@
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import re
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 import requests
+from bs4 import BeautifulSoup
 
-from fetch_news import fetch_news_items, parse_article_page
 from generate_news_graphic import generate_news_graphic
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATE_FILE = BASE_DIR / "state" / "posted_articles.json"
 OUTPUT_DIR = BASE_DIR / "output"
 GRAPH_API_BASE = "https://graph.facebook.com/v26.0"
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://www.thebroch.online/",
+}
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -141,14 +152,112 @@ def _publish_to_facebook(
     print(f"Published Facebook post {target_post_id} with first comment {comment_data.get('id')}")
 
 
+def _normalize_article(raw: Any, fallback_url: str = "") -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raw = {
+            "id": getattr(raw, "id", ""),
+            "url": getattr(raw, "url", fallback_url),
+            "headline": getattr(raw, "headline", "") or getattr(raw, "title", ""),
+            "summary": getattr(raw, "summary", "") or getattr(raw, "body", ""),
+            "published_date": getattr(raw, "published_date", "") or getattr(raw, "date", ""),
+            "image_url": getattr(raw, "image_url", None) or getattr(raw, "image", None),
+        }
+    url = str(raw.get("url") or fallback_url or "")
+    article_id = str(raw.get("id") or "")
+    if not article_id and url:
+        match = re.search(r"/news/(\d+)", url)
+        article_id = match.group(1) if match else url
+    return {
+        "id": article_id,
+        "url": url,
+        "headline": str(raw.get("headline") or raw.get("title") or "").strip(),
+        "summary": str(raw.get("summary") or raw.get("body") or "").strip(),
+        "published_date": str(raw.get("published_date") or raw.get("date") or "").strip(),
+        "image_url": raw.get("image_url") or raw.get("image"),
+    }
+
+
+def _scrape_single_article(article_url: str) -> dict[str, Any]:
+    resp = requests.get(article_url, headers=HEADERS, timeout=20)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    container = soup.select_one("#ListPageContent") or soup
+    caption_el = container.select_one(".headercaption")
+    published_date = caption_el.get_text(" ", strip=True) if caption_el else ""
+
+    headline = ""
+    for selector in ("h1", "h2", ".news-title", ".article-title", "strong", "b"):
+        el = container.select_one(selector)
+        if el:
+            txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+            if txt and txt.lower() not in {"edit", "view", "club news"}:
+                headline = txt
+                break
+
+    if not headline:
+        slug_match = re.search(r"/news/\d+/([^/?#]+)", article_url)
+        if slug_match:
+            headline = slug_match.group(1).replace("-", " ").title()
+
+    paragraphs = [
+        re.sub(r"\s+", " ", p.get_text(" ", strip=True)).strip()
+        for p in container.select("p")
+    ]
+    paragraphs = [
+        p
+        for p in paragraphs
+        if p
+        and p.lower() not in {"edit", "view"}
+        and not p.lower().startswith("sunday ")
+        and not p.lower().startswith("monday ")
+        and not p.lower().startswith("tuesday ")
+        and not p.lower().startswith("wednesday ")
+        and not p.lower().startswith("thursday ")
+        and not p.lower().startswith("friday ")
+        and not p.lower().startswith("saturday ")
+    ]
+    summary = paragraphs[0] if paragraphs else ""
+
+    img_el = container.select_one("img[src]")
+    image_url = urljoin(article_url, img_el["src"]) if img_el and img_el.get("src") else None
+
+    return _normalize_article(
+        {
+            "url": article_url,
+            "headline": headline,
+            "summary": summary,
+            "published_date": published_date,
+            "image_url": image_url,
+        },
+        fallback_url=article_url,
+    )
+
+
 def _load_override_article(override_url: str) -> dict[str, Any]:
-    article = parse_article_page(override_url)
-    if not article.get("url"):
-        article["url"] = override_url
-    if not article.get("id"):
-        match = re.search(r"/news/(\d+)", override_url)
-        article["id"] = match.group(1) if match else override_url
-    return article
+    try:
+        mod = importlib.import_module("fetch_news")
+        for fn_name in ("parse_article_page", "fetch_article", "get_article"):
+            fn = getattr(mod, fn_name, None)
+            if callable(fn):
+                return _normalize_article(fn(override_url), fallback_url=override_url)
+    except Exception as exc:
+        print(f"Using built-in article parser for override URL ({exc})")
+    return _scrape_single_article(override_url)
+
+
+def _fetch_standard_items() -> list[dict[str, Any]]:
+    mod = importlib.import_module("fetch_news")
+    for fn_name in ("fetch_news_items", "get_new_news_items", "fetch_news", "get_news_items", "main"):
+        fn = getattr(mod, fn_name, None)
+        if callable(fn):
+            res = fn()
+            if isinstance(res, list):
+                return [_normalize_article(x) for x in res]
+    raise AttributeError(
+        "No news-fetching function found in scripts/fetch_news.py "
+        "(expected one of fetch_news_items, get_new_news_items, fetch_news, get_news_items)."
+    )
 
 
 def _output_path_for_article(article: dict[str, Any]) -> Path:
@@ -173,7 +282,7 @@ def main() -> None:
         print(f"Running explicit override URL (bypassing date cutoff & posted check): {override_url}")
         candidates = [_load_override_article(override_url)]
     else:
-        candidates = fetch_news_items()
+        candidates = _fetch_standard_items()
         candidates = [
             item
             for item in candidates
@@ -191,9 +300,9 @@ def main() -> None:
         article_id = str(item.get("id") or "")
         article_url = str(item.get("url") or override_url or "")
         headline = str(item.get("headline") or "")
-        summary = str(item.get("summary") or item.get("body") or "")
-        published_date = str(item.get("published_date") or item.get("date") or "")
-        image_url = item.get("image_url") or item.get("image")
+        summary = str(item.get("summary") or "")
+        published_date = str(item.get("published_date") or "")
+        image_url = item.get("image_url")
 
         graphic_path = _output_path_for_article(item)
         generated = generate_news_graphic(
