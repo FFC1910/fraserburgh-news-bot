@@ -20,8 +20,8 @@ FONT_PATH = ASSETS_DIR / "Montserrat-ExtraBold.ttf"
 CANVAS_WIDTH = 1080
 CANVAS_HEIGHT = 1350
 
-MIN_POSTER_WIDTH = 1000
-MIN_POSTER_HEIGHT = 1000
+MIN_POSTER_WIDTH = 350
+MIN_POSTER_HEIGHT = 350
 
 PHOTO_BOX = (230, 435, 850, 975)
 HEADLINE_BOX = (40, 1000, 1040, 1175)
@@ -31,6 +31,8 @@ CARD_BORDER_COLOR = (235, 235, 240, 220)
 HEADLINE_PILL_COLOR = (12, 12, 14, 215)
 HEADLINE_COLOR = (255, 255, 255)
 CREST_GLOW_COLOR = (255, 255, 255, 70)
+
+CUTOUT_ZOOM = 1.4
 
 HEADERS = {
     "User-Agent": (
@@ -104,7 +106,9 @@ def _trim_transparent_margins(img: Image.Image) -> Image.Image:
     return img
 
 
-def _render_photo_card(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+def _render_photo_card(
+    img: Image.Image, target_w: int, target_h: int, zoom: float = CUTOUT_ZOOM
+) -> Image.Image:
     card = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(card)
 
@@ -118,26 +122,38 @@ def _render_photo_card(img: Image.Image, target_w: int, target_h: int) -> Image.
     )
 
     trimmed = _trim_transparent_margins(img)
-    pad_x = 24
-    pad_top = 20
-    pad_bottom = 12
+    pad_x = 18
+    pad_top = 24
+    pad_bottom = 0
     avail_w = max(1, target_w - pad_x * 2)
     avail_h = max(1, target_h - pad_top - pad_bottom)
 
-    scale = min(avail_w / trimmed.width, avail_h / trimmed.height)
+    base_scale = min(avail_w / trimmed.width, avail_h / trimmed.height)
+    scale = base_scale * max(1.0, zoom)
     new_w = max(1, int(round(trimmed.width * scale)))
     new_h = max(1, int(round(trimmed.height * scale)))
     resized = trimmed.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
     x_pos = (target_w - new_w) // 2
-    y_pos = pad_top + max(0, (avail_h - new_h) // 2)
-    card.alpha_composite(resized, (x_pos, y_pos))
+    if new_h <= avail_h:
+        y_pos = pad_top + (avail_h - new_h) // 2
+    else:
+        overflow_y = new_h - avail_h
+        y_pos = pad_top - int(round(overflow_y * 0.12))
+
+    inner_box = (pad_x, pad_top, target_w - pad_x, target_h - pad_bottom)
+    inner_w = inner_box[2] - inner_box[0]
+    inner_h = inner_box[3] - inner_box[1]
+    inner_layer = Image.new("RGBA", (inner_w, inner_h), (0, 0, 0, 0))
+    inner_layer.alpha_composite(resized, (x_pos - pad_x, y_pos - pad_top))
+
+    card.alpha_composite(inner_layer, (pad_x, pad_top))
     return card
 
 
 def _render_crest_fallback(target_w: int, target_h: int) -> Image.Image:
     box_canvas = _render_photo_card(
-        Image.new("RGBA", (1, 1), (0, 0, 0, 0)), target_w, target_h
+        Image.new("RGBA", (1, 1), (0, 0, 0, 0)), target_w, target_h, zoom=1.0
     )
     if not CREST_PATH.exists():
         return box_canvas
@@ -293,6 +309,10 @@ def generate_news_graphic(
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     if source_img is not None and _is_suitable_instagram_poster(source_img):
+        print(
+            f"Using full poster/card graphic ({source_img.width}x{source_img.height}) -> "
+            f"{CANVAS_WIDTH}x{CANVAS_HEIGHT}"
+        )
         poster = source_img.resize((CANVAS_WIDTH, CANVAS_HEIGHT), Image.Resampling.LANCZOS)
         poster.convert("RGB").save(dest, format="PNG")
         return dest
@@ -323,7 +343,7 @@ def generate_news_graphic(
 
 
 if __name__ == "__main__":
-    sample_headline = os.getenv("TEST_HEADLINE", "DEBUT FOR AARON FRASER")
+    sample_headline = os.getenv("TEST_HEADLINE", "FIVE HUNDRED FOR FIG")
     sample_image = os.getenv("TEST_IMAGE_URL") or None
     out = generate_news_graphic(sample_headline, image_url=sample_image)
     print(f"Generated graphic: {out}")
