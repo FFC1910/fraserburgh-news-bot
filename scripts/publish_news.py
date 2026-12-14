@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
@@ -57,9 +58,11 @@ def _save_posted_state(state: dict[str, Any], path: Path = STATE_FILE) -> None:
 def _already_posted(state: dict[str, Any], article_id: str | None, article_url: str | None) -> bool:
     for entry in state.get("posted", []):
         if isinstance(entry, dict):
-            if article_id and str(entry.get("id", "")) == str(article_id):
+            entry_id = str(entry.get("id") or entry.get("article_id") or "")
+            entry_url = str(entry.get("url") or "")
+            if article_id and entry_id == str(article_id):
                 return True
-            if article_url and str(entry.get("url", "")) == str(article_url):
+            if article_url and entry_url == str(article_url):
                 return True
         elif isinstance(entry, str):
             if article_url and entry == article_url:
@@ -74,6 +77,8 @@ def _record_posted_article(
     article_id: str | None,
     article_url: str | None,
     headline: str | None = None,
+    ig_media_id: str | None = None,
+    fb_post_id: str | None = None,
 ) -> None:
     if _already_posted(state, article_id, article_url):
         return
@@ -82,6 +87,8 @@ def _record_posted_article(
             "id": str(article_id or ""),
             "url": str(article_url or ""),
             "headline": str(headline or ""),
+            "ig_media_id": ig_media_id,
+            "fb_post_id": fb_post_id,
         }
     )
 
@@ -111,11 +118,11 @@ def _publish_to_facebook(
     caption: str,
     article_url: str,
     dry_run: bool,
-) -> None:
+) -> str | None:
     print(f"Facebook first comment URL: {article_url}")
     if dry_run:
         print("DRY_RUN enabled: skipping Facebook post and first comment.")
-        return
+        return None
 
     page_id = (os.getenv("FB_PAGE_ID") or "").strip()
     access_token = (os.getenv("FB_PAGE_ACCESS_TOKEN") or "").strip()
@@ -150,6 +157,72 @@ def _publish_to_facebook(
     comment_resp.raise_for_status()
     comment_data = comment_resp.json()
     print(f"Published Facebook post {target_post_id} with first comment {comment_data.get('id')}")
+    return str(target_post_id)
+
+
+def _publish_to_instagram(
+    caption: str,
+    public_image_url: str | None,
+    dry_run: bool,
+) -> str | None:
+    print(f"Instagram image URL: {public_image_url}")
+    if dry_run:
+        print("DRY_RUN enabled: skipping Instagram publish.")
+        return None
+
+    ig_user_id = (os.getenv("IG_USER_ID") or "").strip()
+    ig_access_token = (
+        os.getenv("IG_ACCESS_TOKEN") or os.getenv("FB_PAGE_ACCESS_TOKEN") or ""
+    ).strip()
+
+    if not ig_user_id or not ig_access_token:
+        raise RuntimeError("Missing IG_USER_ID or IG_ACCESS_TOKEN for live Instagram publish.")
+    if not public_image_url or not public_image_url.startswith(("http://", "https://")):
+        raise RuntimeError(
+            f"Instagram Graph API requires a public HTTP(S) image URL; got: {public_image_url}"
+        )
+
+    create_resp = requests.post(
+        f"{GRAPH_API_BASE}/{ig_user_id}/media",
+        data={
+            "image_url": public_image_url,
+            "caption": caption,
+            "access_token": ig_access_token,
+        },
+        timeout=30,
+    )
+    create_resp.raise_for_status()
+    creation_id = create_resp.json().get("id")
+    if not creation_id:
+        raise RuntimeError(f"Unexpected Instagram media container response: {create_resp.text}")
+
+    # Poll briefly until container is ready if needed
+    for _ in range(5):
+        status_resp = requests.get(
+            f"{GRAPH_API_BASE}/{creation_id}",
+            params={"fields": "status_code", "access_token": ig_access_token},
+            timeout=15,
+        )
+        if status_resp.ok:
+            code = status_resp.json().get("status_code")
+            if code == "FINISHED":
+                break
+            if code == "ERROR":
+                raise RuntimeError(f"Instagram media container failed: {status_resp.text}")
+        time.sleep(2)
+
+    publish_resp = requests.post(
+        f"{GRAPH_API_BASE}/{ig_user_id}/media_publish",
+        data={
+            "creation_id": creation_id,
+            "access_token": ig_access_token,
+        },
+        timeout=30,
+    )
+    publish_resp.raise_for_status()
+    media_id = publish_resp.json().get("id")
+    print(f"Published Instagram media {media_id}")
+    return str(media_id) if media_id else str(creation_id)
 
 
 def _normalize_article(raw: Any, fallback_url: str = "") -> dict[str, Any]:
@@ -257,6 +330,7 @@ def _scrape_single_article(article_url: str) -> dict[str, Any]:
                 continue
             candidate_urls.append(resolved)
 
+    candidate_urls.sort(key=lambda u: "/tn/" in u.lower())
     print(f"Scraped candidate image URLs for {article_url}: {candidate_urls}")
     image_url = candidate_urls[0] if candidate_urls else None
 
@@ -360,15 +434,27 @@ def main() -> None:
         print("Caption preview:")
         print(caption)
 
-        _publish_to_facebook(
+        fb_post_id = _publish_to_facebook(
             image_path=Path(generated),
             caption=caption,
             article_url=article_url,
             dry_run=dry_run,
         )
+        ig_media_id = _publish_to_instagram(
+            caption=caption,
+            public_image_url=str(image_url) if image_url else None,
+            dry_run=dry_run,
+        )
 
         if not dry_run:
-            _record_posted_article(state, article_id=article_id, article_url=article_url, headline=headline)
+            _record_posted_article(
+                state,
+                article_id=article_id,
+                article_url=article_url,
+                headline=headline,
+                ig_media_id=ig_media_id,
+                fb_post_id=fb_post_id,
+            )
             state_changed = True
         else:
             print("DRY_RUN enabled: skipping social publishing and state update.")
