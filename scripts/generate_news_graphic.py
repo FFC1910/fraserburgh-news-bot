@@ -13,22 +13,36 @@ FRAME_PATH = Path("assets/news_frame.png")
 FONT_PATH = Path("assets/Montserrat-ExtraBold.ttf")
 OUTPUT_DIR = Path("output")
 
-# Photo frame coordinates on the 1080x1350 canvas (leaves header and footer clear)
-PHOTO_BOX = (80, 365, 1000, 885)  # 920 x 520
+# Cleanly below CLUB NEWS and well above the headline & footer
+PHOTO_BOX = (80, 395, 1000, 875)  # 920 x 480
 PHOTO_BORDER_WIDTH = 4
 PHOTO_RADIUS = 16
 
 # Headline zone below the photo and above the lower sponsor footer
-HEADLINE_BOX = (80, 915, 1000, 1185)  # 920 x 270
+HEADLINE_BOX = (80, 905, 1000, 1175)  # 920 x 270
 HEADLINE_MAX_LINES = 3
-HEADLINE_MAX_FONT = 64
+HEADLINE_MAX_FONT = 62
 HEADLINE_MIN_FONT = 36
+
+# Thresholds for detecting pre-made Instagram-ready graphics (e.g. 4:5 or 1:1)
+IG_MIN_WIDTH = 800
+IG_MIN_ASPECT = 0.75
+IG_MAX_ASPECT = 1.05
 
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (compatible; FraserburghFCNewsBot/1.0; +https://thebroch.online)"
     )
 }
+
+
+def is_instagram_ready_graphic(photo: Image.Image) -> bool:
+    """Return True if the image is already sized like a finished 4:5 or 1:1 social graphic."""
+    width, height = photo.size
+    if width < IG_MIN_WIDTH or height <= 0:
+        return False
+    aspect = width / height
+    return IG_MIN_ASPECT <= aspect <= IG_MAX_ASPECT
 
 
 def _clean_headline(text: str) -> str:
@@ -64,7 +78,6 @@ def _draw_rounded_photo(
     w = x1 - x0
     h = y1 - y0
 
-    # Soft drop shadow behind the photo frame
     shadow_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     shadow_draw = ImageDraw.Draw(shadow_layer)
     shadow_draw.rounded_rectangle(
@@ -80,7 +93,7 @@ def _draw_rounded_photo(
             photo,
             (w, h),
             method=Image.Resampling.LANCZOS,
-            centering=(0.5, 0.35),
+            centering=(0.5, 0.12),
         ).convert("RGBA")
     else:
         fitted = Image.new("RGBA", (w, h), (28, 30, 34, 255))
@@ -93,7 +106,6 @@ def _draw_rounded_photo(
     rounded_photo.paste(fitted, (0, 0), mask=mask)
     canvas.alpha_composite(rounded_photo, dest=(x0, y0))
 
-    # Crisp border around the photo window
     overlay = ImageDraw.Draw(canvas)
     overlay.rounded_rectangle(
         (x0, y0, x1, y1),
@@ -134,7 +146,6 @@ def _wrap_headline(
         if current:
             lines.append(current)
 
-        # Check if all words fit within max_lines and max_height
         reconstructed = " ".join(lines)
         if len(lines) <= max_lines and reconstructed == text:
             line_heights = [
@@ -146,7 +157,6 @@ def _wrap_headline(
             if total_h <= max_height:
                 return lines, font, line_spacing
 
-    # Fallback: truncate last line with ellipsis at minimum font size
     font = _load_font(HEADLINE_MIN_FONT)
     line_spacing = max(10, int(HEADLINE_MIN_FONT * 0.22))
     lines = []
@@ -169,16 +179,26 @@ def _wrap_headline(
     if len(lines) > max_lines:
         lines = lines[:max_lines]
 
-    # Ensure last line fits within max_width with ellipsis if needed
     last = lines[-1]
-    while last and (draw.textbbox((0, 0), last, font=font)[2] - draw.textbbox((0, 0), last, font=font)[0]) > max_width:
+    while (
+        last
+        and (
+            draw.textbbox((0, 0), last, font=font)[2]
+            - draw.textbbox((0, 0), last, font=font)[0]
+        )
+        > max_width
+    ):
         last = last[:-1].rstrip()
     if last and not last.endswith("…"):
         trimmed = last
-        while trimmed and (
-            draw.textbbox((0, 0), f"{trimmed}…", font=font)[2]
-            - draw.textbbox((0, 0), f"{trimmed}…", font=font)[0]
-        ) > max_width:
+        while (
+            trimmed
+            and (
+                draw.textbbox((0, 0), f"{trimmed}…", font=font)[2]
+                - draw.textbbox((0, 0), f"{trimmed}…", font=font)[0]
+            )
+            > max_width
+        ):
             trimmed = trimmed[:-1].rstrip()
         last = f"{trimmed}…" if trimmed else "…"
     lines[-1] = last
@@ -209,7 +229,6 @@ def _draw_headline(
     total_height = sum(m[2] for m in metrics) + line_spacing * max(0, len(metrics) - 1)
     start_y = y0 + max(0, (max_height - total_height) // 2)
 
-    # Subtle dark backing plate behind headline for strong legibility over spotlight glow
     pad_x = 24
     pad_y = 14
     max_line_w = max((m[1] for m in metrics), default=0)
@@ -250,17 +269,26 @@ def generate_news_graphic(
     image_url: str | None = None,
     output_path: Path | None = None,
 ) -> Path:
-    if not FRAME_PATH.exists():
-        raise FileNotFoundError(f"Missing template frame: {FRAME_PATH}")
-
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     target_path = output_path or (OUTPUT_DIR / "news_preview.png")
+
+    photo = _download_image(image_url) if image_url else None
+
+    if photo is not None and is_instagram_ready_graphic(photo):
+        print(
+            f"Using existing Instagram-ready graphic directly "
+            f"({photo.width}x{photo.height})"
+        )
+        photo.save(target_path, format="PNG", optimize=True)
+        return target_path
+
+    if not FRAME_PATH.exists():
+        raise FileNotFoundError(f"Missing template frame: {FRAME_PATH}")
 
     frame = Image.open(FRAME_PATH).convert("RGBA")
     if frame.size != CANVAS_SIZE:
         frame = frame.resize(CANVAS_SIZE, Image.Resampling.LANCZOS)
 
-    photo = _download_image(image_url) if image_url else None
     _draw_rounded_photo(frame, photo, PHOTO_BOX)
     _draw_headline(frame, headline, HEADLINE_BOX)
 
