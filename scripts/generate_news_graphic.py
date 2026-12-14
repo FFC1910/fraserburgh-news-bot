@@ -26,6 +26,9 @@ MIN_POSTER_HEIGHT = 1000
 PHOTO_BOX = (230, 435, 850, 975)
 HEADLINE_BOX = (40, 1000, 1040, 1175)
 
+CARD_BG_COLOR = (10, 10, 12, 245)
+CARD_BORDER_COLOR = (235, 235, 240, 220)
+HEADLINE_PILL_COLOR = (12, 12, 14, 215)
 HEADLINE_COLOR = (255, 255, 255)
 CREST_GLOW_COLOR = (255, 255, 255, 70)
 
@@ -44,8 +47,7 @@ def _clean_headline(text: str | None) -> str:
         return ""
     if not isinstance(text, str):
         text = getattr(text, "headline", str(text))
-    cleaned = re.sub(r"\s+", " ", text or "").strip()
-    return cleaned
+    return re.sub(r"\s+", " ", text or "").strip().upper()
 
 
 def _is_suitable_instagram_poster(img: Image.Image) -> bool:
@@ -92,26 +94,56 @@ def _load_image_from_source(source: str | Path | None) -> Image.Image | None:
     return None
 
 
-def _fit_cover(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
-    src_w, src_h = img.size
-    if src_w <= 0 or src_h <= 0:
-        return Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
-    scale = max(target_w / src_w, target_h / src_h)
-    new_w = max(1, int(round(src_w * scale)))
-    new_h = max(1, int(round(src_h * scale)))
-    resized = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-    left = max(0, (new_w - target_w) // 2)
-    top = max(0, (new_h - target_h) // 2)
-    return resized.crop((left, top, left + target_w, top + target_h))
+def _trim_transparent_margins(img: Image.Image) -> Image.Image:
+    if img.mode != "RGBA":
+        return img
+    alpha = img.getchannel("A")
+    bbox = alpha.getbbox()
+    if bbox:
+        return img.crop(bbox)
+    return img
+
+
+def _render_photo_card(img: Image.Image, target_w: int, target_h: int) -> Image.Image:
+    card = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(card)
+
+    radius = 18
+    draw.rounded_rectangle(
+        (0, 0, target_w - 1, target_h - 1),
+        radius=radius,
+        fill=CARD_BG_COLOR,
+        outline=CARD_BORDER_COLOR,
+        width=3,
+    )
+
+    trimmed = _trim_transparent_margins(img)
+    pad_x = 24
+    pad_top = 20
+    pad_bottom = 12
+    avail_w = max(1, target_w - pad_x * 2)
+    avail_h = max(1, target_h - pad_top - pad_bottom)
+
+    scale = min(avail_w / trimmed.width, avail_h / trimmed.height)
+    new_w = max(1, int(round(trimmed.width * scale)))
+    new_h = max(1, int(round(trimmed.height * scale)))
+    resized = trimmed.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+    x_pos = (target_w - new_w) // 2
+    y_pos = pad_top + max(0, (avail_h - new_h) // 2)
+    card.alpha_composite(resized, (x_pos, y_pos))
+    return card
 
 
 def _render_crest_fallback(target_w: int, target_h: int) -> Image.Image:
-    box_canvas = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    box_canvas = _render_photo_card(
+        Image.new("RGBA", (1, 1), (0, 0, 0, 0)), target_w, target_h
+    )
     if not CREST_PATH.exists():
         return box_canvas
 
     with Image.open(CREST_PATH) as crest_raw:
-        crest = crest_raw.convert("RGBA")
+        crest = _trim_transparent_margins(crest_raw.convert("RGBA"))
 
     scale = min((target_w * 0.72) / crest.width, (target_h * 0.72) / crest.height)
     crest_w = max(1, int(round(crest.width * scale)))
@@ -184,28 +216,31 @@ def _draw_headline(
     box_h = bottom - top
     draw = ImageDraw.Draw(canvas)
 
-    chosen_font = _load_font(64)
-    chosen_lines = _wrap_headline(draw, text, box_w, chosen_font)
+    inner_pad_x = 32
+    max_text_w = max(1, box_w - inner_pad_x * 2)
 
-    for font_size in range(68, 25, -2):
+    chosen_font = _load_font(54)
+    chosen_lines = _wrap_headline(draw, text, max_text_w, chosen_font)
+
+    for font_size in range(60, 26, -2):
         font = _load_font(font_size)
-        lines = _wrap_headline(draw, text, box_w, font)
-        if len(lines) > 3:
+        lines = _wrap_headline(draw, text, max_text_w, font)
+        if len(lines) > 2:
             continue
-        line_spacing = max(6, int(font_size * 0.2))
+        line_spacing = max(8, int(font_size * 0.2))
         line_heights: list[int] = []
         max_line_w = 0
         for line in lines:
             bbox = draw.textbbox((0, 0), line, font=font)
             max_line_w = max(max_line_w, bbox[2] - bbox[0])
             line_heights.append(bbox[3] - bbox[1])
-        total_h = sum(line_heights) + line_spacing * max(0, len(lines) - 1)
-        if max_line_w <= box_w and total_h <= box_h:
+        total_h = sum(line_heights) + line_spacing * max(0, len(lines) - 1) + 28
+        if max_line_w <= max_text_w and total_h <= box_h:
             chosen_font = font
             chosen_lines = lines
             break
 
-    line_spacing = max(6, int(getattr(chosen_font, "size", 36) * 0.2))
+    line_spacing = max(8, int(getattr(chosen_font, "size", 42) * 0.2))
     metrics = []
     for line in chosen_lines:
         bbox = draw.textbbox((0, 0), line, font=chosen_font)
@@ -213,11 +248,25 @@ def _draw_headline(
         h = bbox[3] - bbox[1]
         metrics.append((line, w, h, bbox[0], bbox[1]))
 
-    total_height = sum(m[2] for m in metrics) + line_spacing * max(0, len(metrics) - 1)
-    y_cursor = top + max(0, (box_h - total_height) // 2)
+    text_block_h = sum(m[2] for m in metrics) + line_spacing * max(0, len(metrics) - 1)
+    max_w = max((m[1] for m in metrics), default=0)
 
+    pill_w = min(box_w, max_w + inner_pad_x * 2)
+    pill_h = min(box_h, text_block_h + 28)
+    pill_left = left + (box_w - pill_w) // 2
+    pill_top = top + (box_h - pill_h) // 2
+    pill_right = pill_left + pill_w
+    pill_bottom = pill_top + pill_h
+
+    draw.rounded_rectangle(
+        (pill_left, pill_top, pill_right, pill_bottom),
+        radius=14,
+        fill=HEADLINE_PILL_COLOR,
+    )
+
+    y_cursor = pill_top + max(0, (pill_h - text_block_h) // 2)
     for line, w, h, off_x, off_y in metrics:
-        x_cursor = left + max(0, (box_w - w) // 2) - off_x
+        x_cursor = pill_left + max(0, (pill_w - w) // 2) - off_x
         draw.text(
             (x_cursor, y_cursor - off_y),
             line,
@@ -262,8 +311,8 @@ def generate_news_graphic(
     photo_h = photo_bottom - photo_top
 
     if source_img is not None:
-        fitted = _fit_cover(source_img, photo_w, photo_h)
-        frame.alpha_composite(fitted, (photo_left, photo_top))
+        card_layer = _render_photo_card(source_img, photo_w, photo_h)
+        frame.alpha_composite(card_layer, (photo_left, photo_top))
     else:
         crest_layer = _render_crest_fallback(photo_w, photo_h)
         frame.alpha_composite(crest_layer, (photo_left, photo_top))
@@ -274,7 +323,7 @@ def generate_news_graphic(
 
 
 if __name__ == "__main__":
-    sample_headline = os.getenv("TEST_HEADLINE", "FIVE HUNDRED FOR FIG")
+    sample_headline = os.getenv("TEST_HEADLINE", "DEBUT FOR AARON FRASER")
     sample_image = os.getenv("TEST_IMAGE_URL") or None
     out = generate_news_graphic(sample_headline, image_url=sample_image)
     print(f"Generated graphic: {out}")
