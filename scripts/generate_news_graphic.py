@@ -38,6 +38,7 @@ HEADERS = {
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     ),
+    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
     "Referer": "https://www.thebroch.online/",
 }
 
@@ -73,6 +74,13 @@ def _download_image(url: str, timeout: int = 20) -> Image.Image | None:
             allow_redirects=True,
         )
         resp.raise_for_status()
+        content_type = (resp.headers.get("Content-Type") or "").lower()
+        if "text/html" in content_type:
+            print(
+                f"Skipping image URL '{safe_url}': "
+                f"server returned HTML instead of image"
+            )
+            return None
         img = Image.open(io.BytesIO(resp.content))
         img = ImageOps.exif_transpose(img)
         rgb = img.convert("RGB")
