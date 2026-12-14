@@ -38,7 +38,7 @@ jobs:
 
       - name: Run news feed bot
         env:
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
           ARTICLE_URL: ${{ github.event.inputs.article_url || '' }}
           META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
@@ -51,8 +51,8 @@ jobs:
         run: |
           python scripts/publish_news.py
 
-      - name: Upload preview graphics on dry run or workflow dispatch
-        if: always() && (github.event_name == 'workflow_dispatch')
+      - name: Upload preview graphics on workflow dispatch
+        if: always() && github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: news-bot-preview
