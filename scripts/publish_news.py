@@ -10,6 +10,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 CANVAS_SIZE = (1080, 1350)
 FRAME_PATH = Path("assets/news_frame.png")
+CREST_PATH = Path("assets/Fraserburgh.png")
 FONT_PATH = Path("assets/Montserrat-ExtraBold.ttf")
 OUTPUT_DIR = Path("output")
 
@@ -32,8 +33,11 @@ IG_MAX_ASPECT = 1.05
 
 HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (compatible; FraserburghFCNewsBot/1.0; +https://thebroch.online)"
-    )
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://www.thebroch.online/",
 }
 
 
@@ -58,14 +62,34 @@ def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
 
 
 def _download_image(url: str, timeout: int = 20) -> Image.Image | None:
+    print(f"Downloading article image: {url}")
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=timeout)
+        resp = requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True)
         resp.raise_for_status()
         img = Image.open(io.BytesIO(resp.content))
         img = ImageOps.exif_transpose(img)
-        return img.convert("RGB")
-    except Exception:
+        rgb = img.convert("RGB")
+        print(f"Downloaded image successfully: {rgb.width}x{rgb.height}")
+        return rgb
+    except Exception as exc:
+        print(f"Failed to download image '{url}': {exc}")
         return None
+
+
+def _build_fallback_photo(w: int, h: int) -> Image.Image:
+    card = Image.new("RGBA", (w, h), (24, 26, 30, 255))
+    if CREST_PATH.exists():
+        try:
+            crest = Image.open(CREST_PATH).convert("RGBA")
+            max_crest_w = int(w * 0.42)
+            max_crest_h = int(h * 0.42)
+            crest.thumbnail((max_crest_w, max_crest_h), Image.Resampling.LANCZOS)
+            cx = (w - crest.width) // 2
+            cy = (h - crest.height) // 2
+            card.alpha_composite(crest, dest=(cx, cy))
+        except Exception:
+            pass
+    return card
 
 
 def _draw_rounded_photo(
@@ -97,7 +121,7 @@ def _draw_rounded_photo(
             centering=(0.5, 0.12),
         ).convert("RGBA")
     else:
-        fitted = Image.new("RGBA", (w, h), (28, 30, 34, 255))
+        fitted = _build_fallback_photo(w, h)
 
     mask = Image.new("L", (w, h), 0)
     mask_draw = ImageDraw.Draw(mask)
@@ -128,7 +152,6 @@ def _wrap_headline(
         font = _load_font(HEADLINE_MAX_FONT)
         return ["CLUB NEWS"], font, 16
 
-    # Prefer fitting on a single line if possible down to HEADLINE_SINGLE_LINE_MIN_FONT
     for font_size in range(HEADLINE_MAX_FONT, HEADLINE_SINGLE_LINE_MIN_FONT - 1, -1):
         font = _load_font(font_size)
         bbox = draw.textbbox((0, 0), text, font=font)
@@ -137,7 +160,6 @@ def _wrap_headline(
         if line_w <= max_width and line_h <= max_height:
             return [text], font, 0
 
-    # Otherwise wrap across up to max_lines
     for font_size in range(HEADLINE_MAX_FONT, HEADLINE_MIN_FONT - 1, -1):
         font = _load_font(font_size)
         line_spacing = max(10, int(font_size * 0.22))
