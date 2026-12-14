@@ -1,1 +1,279 @@
+from __future__ import annotations
 
+import io
+import os
+import re
+from pathlib import Path
+
+import requests
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+
+CANVAS_SIZE = (1080, 1350)
+FRAME_PATH = Path("assets/news_frame.png")
+FONT_PATH = Path("assets/Montserrat-ExtraBold.ttf")
+OUTPUT_DIR = Path("output")
+
+# Photo frame coordinates on the 1080x1350 canvas (leaves header and footer clear)
+PHOTO_BOX = (80, 365, 1000, 885)  # 920 x 520
+PHOTO_BORDER_WIDTH = 4
+PHOTO_RADIUS = 16
+
+# Headline zone below the photo and above the lower sponsor footer
+HEADLINE_BOX = (80, 915, 1000, 1185)  # 920 x 270
+HEADLINE_MAX_LINES = 3
+HEADLINE_MAX_FONT = 64
+HEADLINE_MIN_FONT = 36
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (compatible; FraserburghFCNewsBot/1.0; +https://thebroch.online)"
+    )
+}
+
+
+def _clean_headline(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
+    return cleaned.upper()
+
+
+def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    if FONT_PATH.exists():
+        return ImageFont.truetype(str(FONT_PATH), size=size)
+    return ImageFont.load_default()
+
+
+def _download_image(url: str, timeout: int = 20) -> Image.Image | None:
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=timeout)
+        resp.raise_for_status()
+        img = Image.open(io.BytesIO(resp.content))
+        img = ImageOps.exif_transpose(img)
+        return img.convert("RGB")
+    except Exception:
+        return None
+
+
+def _draw_rounded_photo(
+    canvas: Image.Image,
+    photo: Image.Image | None,
+    box: tuple[int, int, int, int],
+    radius: int = PHOTO_RADIUS,
+    border_width: int = PHOTO_BORDER_WIDTH,
+) -> None:
+    x0, y0, x1, y1 = box
+    w = x1 - x0
+    h = y1 - y0
+
+    # Soft drop shadow behind the photo frame
+    shadow_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    shadow_draw = ImageDraw.Draw(shadow_layer)
+    shadow_draw.rounded_rectangle(
+        (x0 - 4, y0 + 4, x1 + 4, y1 + 12),
+        radius=radius + 2,
+        fill=(0, 0, 0, 175),
+    )
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=12))
+    canvas.alpha_composite(shadow_layer)
+
+    if photo is not None:
+        fitted = ImageOps.fit(
+            photo,
+            (w, h),
+            method=Image.Resampling.LANCZOS,
+            centering=(0.5, 0.35),
+        ).convert("RGBA")
+    else:
+        fitted = Image.new("RGBA", (w, h), (28, 30, 34, 255))
+
+    mask = Image.new("L", (w, h), 0)
+    mask_draw = ImageDraw.Draw(mask)
+    mask_draw.rounded_rectangle((0, 0, w, h), radius=radius, fill=255)
+
+    rounded_photo = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    rounded_photo.paste(fitted, (0, 0), mask=mask)
+    canvas.alpha_composite(rounded_photo, dest=(x0, y0))
+
+    # Crisp border around the photo window
+    overlay = ImageDraw.Draw(canvas)
+    overlay.rounded_rectangle(
+        (x0, y0, x1, y1),
+        radius=radius,
+        outline=(255, 255, 255, 220),
+        width=border_width,
+    )
+
+
+def _wrap_headline(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    max_width: int,
+    max_height: int,
+    max_lines: int = HEADLINE_MAX_LINES,
+) -> tuple[list[str], ImageFont.FreeTypeFont | ImageFont.ImageFont, int]:
+    words = text.split()
+    if not words:
+        font = _load_font(HEADLINE_MAX_FONT)
+        return ["CLUB NEWS"], font, 16
+
+    for font_size in range(HEADLINE_MAX_FONT, HEADLINE_MIN_FONT - 1, -2):
+        font = _load_font(font_size)
+        line_spacing = max(10, int(font_size * 0.22))
+        lines: list[str] = []
+        current = ""
+
+        for word in words:
+            candidate = f"{current} {word}".strip()
+            bbox = draw.textbbox((0, 0), candidate, font=font)
+            if (bbox[2] - bbox[0]) <= max_width:
+                current = candidate
+            else:
+                if current:
+                    lines.append(current)
+                current = word
+
+        if current:
+            lines.append(current)
+
+        # Check if all words fit within max_lines and max_height
+        reconstructed = " ".join(lines)
+        if len(lines) <= max_lines and reconstructed == text:
+            line_heights = [
+                draw.textbbox((0, 0), line, font=font)[3]
+                - draw.textbbox((0, 0), line, font=font)[1]
+                for line in lines
+            ]
+            total_h = sum(line_heights) + line_spacing * max(0, len(lines) - 1)
+            if total_h <= max_height:
+                return lines, font, line_spacing
+
+    # Fallback: truncate last line with ellipsis at minimum font size
+    font = _load_font(HEADLINE_MIN_FONT)
+    line_spacing = max(10, int(HEADLINE_MIN_FONT * 0.22))
+    lines = []
+    current = ""
+    for word in words:
+        candidate = f"{current} {word}".strip()
+        bbox = draw.textbbox((0, 0), candidate, font=font)
+        if (bbox[2] - bbox[0]) <= max_width:
+            current = candidate
+        else:
+            if current:
+                lines.append(current)
+            current = word
+            if len(lines) == max_lines:
+                break
+
+    if len(lines) < max_lines and current:
+        lines.append(current)
+
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+
+    # Ensure last line fits within max_width with ellipsis if needed
+    last = lines[-1]
+    while last and (draw.textbbox((0, 0), last, font=font)[2] - draw.textbbox((0, 0), last, font=font)[0]) > max_width:
+        last = last[:-1].rstrip()
+    if last and not last.endswith("…"):
+        trimmed = last
+        while trimmed and (
+            draw.textbbox((0, 0), f"{trimmed}…", font=font)[2]
+            - draw.textbbox((0, 0), f"{trimmed}…", font=font)[0]
+        ) > max_width:
+            trimmed = trimmed[:-1].rstrip()
+        last = f"{trimmed}…" if trimmed else "…"
+    lines[-1] = last
+
+    return lines, font, line_spacing
+
+
+def _draw_headline(
+    canvas: Image.Image,
+    headline: str,
+    box: tuple[int, int, int, int] = HEADLINE_BOX,
+) -> None:
+    x0, y0, x1, y1 = box
+    max_width = x1 - x0
+    max_height = y1 - y0
+    text = _clean_headline(headline)
+
+    temp_draw = ImageDraw.Draw(canvas)
+    lines, font, line_spacing = _wrap_headline(temp_draw, text, max_width, max_height)
+
+    metrics = []
+    for line in lines:
+        bbox = temp_draw.textbbox((0, 0), line, font=font)
+        w = bbox[2] - bbox[0]
+        h = bbox[3] - bbox[1]
+        metrics.append((line, w, h, bbox[0], bbox[1]))
+
+    total_height = sum(m[2] for m in metrics) + line_spacing * max(0, len(metrics) - 1)
+    start_y = y0 + max(0, (max_height - total_height) // 2)
+
+    # Subtle dark backing plate behind headline for strong legibility over spotlight glow
+    pad_x = 24
+    pad_y = 14
+    max_line_w = max((m[1] for m in metrics), default=0)
+    bg_left = max(40, (1080 - max_line_w) // 2 - pad_x)
+    bg_right = min(1040, (1080 + max_line_w) // 2 + pad_x)
+    bg_top = max(y0 - 8, start_y - pad_y)
+    bg_bottom = min(y1 + 8, start_y + total_height + pad_y)
+
+    backing = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    backing_draw = ImageDraw.Draw(backing)
+    backing_draw.rounded_rectangle(
+        (bg_left, bg_top, bg_right, bg_bottom),
+        radius=14,
+        fill=(12, 13, 16, 170),
+    )
+    canvas.alpha_composite(backing)
+
+    draw = ImageDraw.Draw(canvas)
+    cur_y = start_y
+    stroke_w = max(2, int(getattr(font, "size", 48) * 0.05))
+
+    for line, w, h, bx0, by0 in metrics:
+        draw_x = (1080 - w) // 2 - bx0
+        draw_y = cur_y - by0
+        draw.text(
+            (draw_x, draw_y),
+            line,
+            font=font,
+            fill=(255, 255, 255, 255),
+            stroke_width=stroke_w,
+            stroke_fill=(10, 10, 12, 230),
+        )
+        cur_y += h + line_spacing
+
+
+def generate_news_graphic(
+    headline: str,
+    image_url: str | None = None,
+    output_path: Path | None = None,
+) -> Path:
+    if not FRAME_PATH.exists():
+        raise FileNotFoundError(f"Missing template frame: {FRAME_PATH}")
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    target_path = output_path or (OUTPUT_DIR / "news_preview.png")
+
+    frame = Image.open(FRAME_PATH).convert("RGBA")
+    if frame.size != CANVAS_SIZE:
+        frame = frame.resize(CANVAS_SIZE, Image.Resampling.LANCZOS)
+
+    photo = _download_image(image_url) if image_url else None
+    _draw_rounded_photo(frame, photo, PHOTO_BOX)
+    _draw_headline(frame, headline, HEADLINE_BOX)
+
+    final_img = frame.convert("RGB")
+    final_img.save(target_path, format="PNG", optimize=True)
+    return target_path
+
+
+if __name__ == "__main__":
+    sample_headline = os.getenv(
+        "TEST_HEADLINE",
+        "BROCH SIGN MIDFIELDER AHEAD OF WEEKEND CLASH",
+    )
+    sample_img = os.getenv("TEST_IMAGE_URL") or None
+    out = generate_news_graphic(sample_headline, image_url=sample_img)
+    print(f"Saved graphic to {out}")
