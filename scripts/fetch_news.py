@@ -241,7 +241,7 @@ def _normalize_image_url(raw_src: str, page_url: str) -> list[str]:
     elif encoded.startswith("/"):
         candidates.append(urljoin(f"{BASE_URL}/", encoded.lstrip("/")))
     else:
-        candidates.append(urljoin(page_url.rstrip("/") + "/", encoded))
+        candidates.append(urljoin(page_url, encoded))
         root_cand = urljoin(f"{BASE_URL}/", encoded)
         if root_cand not in candidates:
             candidates.append(root_cand)
@@ -287,13 +287,20 @@ def _extract_article_image_url(soup: BeautifulSoup, page_url: str) -> str | None
             if raw:
                 candidates.extend(_normalize_image_url(raw, page_url))
 
+    print(f"Image candidates ({len(candidates)}) for {page_url}: {candidates}")
+
     seen: set[str] = set()
     for cand in candidates:
-        if cand in seen or _is_skippable_image(cand):
+        if cand in seen:
             continue
         seen.add(cand)
+        if _is_skippable_image(cand):
+            print(f"Skipping image candidate: {cand}")
+            continue
+        print(f"Selected article image URL: {cand}")
         return cand
 
+    print(f"No usable article image found for {page_url}")
     return None
 
 
