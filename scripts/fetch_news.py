@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -24,6 +24,12 @@ HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
 
+IMAGE_HEADERS = {
+    "User-Agent": HEADERS["User-Agent"],
+    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    "Referer": f"{BASE_URL}/",
+}
+
 SITE_TITLE_NOISE = {
     "the broch online",
     "fraserburgh fc",
@@ -31,6 +37,24 @@ SITE_TITLE_NOISE = {
     "the broch",
     "club news",
     "news",
+}
+
+HEADLINE_STOPWORDS = {
+    "the",
+    "for",
+    "and",
+    "with",
+    "from",
+    "into",
+    "onto",
+    "over",
+    "after",
+    "debut",
+    "news",
+    "club",
+    "broch",
+    "fraserburgh",
+    "fc",
 }
 
 ABBREVIATIONS = (
@@ -46,15 +70,16 @@ ABBREVIATIONS = (
     "u.s.",
 )
 
-SKIP_IMAGE_TOKENS = (
-    "crest",
-    "badge",
-    "logo",
-    "icon",
+UI_OR_ICON_TOKENS = (
+    "navmenu",
+    "downmob",
+    "genoablack",
+    "social/",
+    "facebook",
+    "xblack",
+    "instagram",
+    "youtube",
     "favicon",
-    "sponsor",
-    "score",
-    "avatar",
     "sprite",
 )
 
@@ -208,13 +233,6 @@ def extract_first_sentence(text: str, max_chars: int = 280) -> str:
     return cleaned
 
 
-def _is_skippable_image(url: str) -> bool:
-    low = url.lower()
-    if not low or low.startswith("data:") or low.endswith(".svg"):
-        return True
-    return any(tok in low for tok in SKIP_IMAGE_TOKENS)
-
-
 def _extract_img_candidate(img_tag: Any) -> str | None:
     for attr in ("data-src", "data-lazy-src", "data-original", "src"):
         val = (img_tag.get(attr) or "").strip()
@@ -228,79 +246,207 @@ def _extract_img_candidate(img_tag: Any) -> str | None:
     return None
 
 
-def _normalize_image_url(raw_src: str, page_url: str) -> list[str]:
+def _expand_candidate_urls(raw_src: str, page_url: str) -> list[str]:
     cleaned = (raw_src or "").strip().replace("\\", "/")
-    if not cleaned or cleaned.startswith("data:"):
+    if not cleaned or cleaned.startswith("data:") or cleaned.lower().endswith(".svg"):
         return []
 
     encoded = quote(cleaned, safe=":/?#[]@!$&'()*+,;=-._~%")
-    candidates: list[str] = []
+    urls: list[str] = []
 
     if re.match(r"^https?://", encoded, flags=re.I):
-        candidates.append(encoded)
+        urls.append(encoded)
     elif encoded.startswith("/"):
-        candidates.append(urljoin(f"{BASE_URL}/", encoded.lstrip("/")))
+        urls.append(urljoin(f"{BASE_URL}/", encoded.lstrip("/")))
     else:
-        candidates.append(urljoin(page_url, encoded))
-        root_cand = urljoin(f"{BASE_URL}/", encoded)
-        if root_cand not in candidates:
-            candidates.append(root_cand)
+        # Root-relative first for site assets like 'img/thebroch/...', then page-relative
+        root_url = urljoin(f"{BASE_URL}/", encoded)
+        urls.append(root_url)
+        page_url_cand = urljoin(page_url.rstrip("/") + "/", encoded)
+        if page_url_cand not in urls:
+            urls.append(page_url_cand)
 
-    return candidates
+    return urls
 
 
-def _extract_article_image_url(soup: BeautifulSoup, page_url: str) -> str | None:
-    candidates: list[str] = []
-    scope = soup.find("article") or soup.find("main") or soup
+def _parse_dimensions(img_tag: Any, parent_figure: Any) -> tuple[int | None, int | None]:
+    w: int | None = None
+    h: int | None = None
 
-    for fig in scope.select("figure.ArticleLeftImage img, .FlexOne figure img, figure img"):
-        raw = _extract_img_candidate(fig)
-        if raw:
-            candidates.extend(_normalize_image_url(raw, page_url))
+    if parent_figure is not None:
+        style = parent_figure.get("style") or ""
+        mw = re.search(r"--width[a-zA-Z0-9_-]*\s*:\s*(\d+)", style)
+        mh = re.search(r"--height[a-zA-Z0-9_-]*\s*:\s*(\d+)", style)
+        if mw and mh:
+            w, h = int(mw.group(1)), int(mh.group(1))
 
-    for img in scope.find_all("img"):
+    if not w or not h:
+        try:
+            aw = int(re.sub(r"[^\d]", "", str(img_tag.get("width") or "")))
+            ah = int(re.sub(r"[^\d]", "", str(img_tag.get("height") or "")))
+            if aw > 0 and ah > 0:
+                w, h = aw, ah
+        except ValueError:
+            pass
+
+    return w, h
+
+
+def _headline_keywords(headline: str, summary: str) -> list[str]:
+    source = f"{headline} {summary}".lower()
+    words = re.findall(r"[a-z]{3,}", source)
+    keywords: list[str] = []
+    for word in words:
+        if word not in HEADLINE_STOPWORDS and word not in keywords:
+            keywords.append(word)
+    return keywords
+
+
+def _score_candidate(
+    url: str,
+    img_tag: Any,
+    parent_figure: Any,
+    in_article_scope: bool,
+    keywords: list[str],
+) -> int:
+    score = 0
+    low_url = unquote(url).lower()
+
+    if any(tok in low_url for tok in UI_OR_ICON_TOKENS):
+        return -1000
+
+    if in_article_scope:
+        score += 40
+
+    if parent_figure is not None:
+        score += 35
+        fig_classes = " ".join(parent_figure.get("class") or []).lower()
+        if "article" in fig_classes:
+            score += 20
+
+    caption_text = ""
+    if parent_figure is not None:
+        figcaption = parent_figure.find("figcaption")
+        if figcaption:
+            caption_text = _clean_text(figcaption.get_text(" ", strip=True)).lower()
+    alt_text = _clean_text(img_tag.get("alt") if img_tag else "").lower()
+
+    haystack = f"{low_url} {alt_text} {caption_text}"
+    for kw in keywords:
+        if kw in haystack:
+            score += 30
+
+    if "/img/thebroch/" in low_url:
+        score += 25
+
+    w, h = _parse_dimensions(img_tag, parent_figure)
+    if w and h:
+        if max(w, h) >= 400 and min(w, h) >= 200:
+            score += 25
+        elif max(w, h) <= 80:
+            score -= 50
+
+    return score
+
+
+def _verify_image_url(url: str, timeout: int = 10) -> bool:
+    try:
+        resp = requests.get(
+            url,
+            headers=IMAGE_HEADERS,
+            timeout=timeout,
+            allow_redirects=True,
+            stream=True,
+        )
+        try:
+            if resp.status_code != 200:
+                return False
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            if content_type and not content_type.startswith("image/"):
+                return False
+            return True
+        finally:
+            resp.close()
+    except Exception:
+        return False
+
+
+def _select_best_article_image_url(
+    soup: BeautifulSoup,
+    page_url: str,
+    headline: str,
+    summary: str,
+) -> str | None:
+    keywords = _headline_keywords(headline, summary)
+    article_container = (
+        soup.select_one(".FlexOne")
+        or soup.find("article")
+        or soup.find("main")
+        or soup
+    )
+
+    scored_entries: list[tuple[int, str]] = []
+    seen_urls: set[str] = set()
+
+    for img in soup.find_all("img"):
         raw = _extract_img_candidate(img)
-        if raw:
-            candidates.extend(_normalize_image_url(raw, page_url))
+        if not raw:
+            continue
+        parent_fig = img.find_parent("figure")
+        in_scope = img.find_parent(
+            lambda tag: tag is article_container
+            or (
+                tag.name == "div"
+                and any(
+                    c in ("FlexOne", "panel-body", "panel-primary")
+                    for c in (tag.get("class") or [])
+                )
+            )
+        ) is not None
 
-    for el in scope.find_all(style=True):
-        style_val = el.get("style") or ""
-        for match in re.findall(
-            r"url\(\s*['\"]?([^'\")]+)['\"]?\s*\)",
-            style_val,
-            flags=re.I,
+        expanded = _expand_candidate_urls(raw, page_url)
+        for idx, cand_url in enumerate(expanded):
+            if cand_url in seen_urls:
+                continue
+            seen_urls.add(cand_url)
+            base_score = _score_candidate(
+                url=cand_url,
+                img_tag=img,
+                parent_figure=parent_fig,
+                in_article_scope=in_scope,
+                keywords=keywords,
+            )
+            if base_score < 0:
+                continue
+            # Slight preference for the primary candidate URL before fallback URLs
+            scored_entries.append((base_score - idx * 2, cand_url))
+
+    if not scored_entries:
+        for meta_attr in (
+            {"property": "og:image"},
+            {"name": "twitter:image"},
+            {"property": "twitter:image"},
         ):
-            candidates.extend(_normalize_image_url(match.strip(), page_url))
+            tag = soup.find("meta", attrs=meta_attr)
+            if tag and tag.get("content"):
+                for cand_url in _expand_candidate_urls(tag["content"].strip(), page_url):
+                    if cand_url not in seen_urls:
+                        seen_urls.add(cand_url)
+                        scored_entries.append((10, cand_url))
 
-    for meta_attr in (
-        {"property": "og:image"},
-        {"name": "twitter:image"},
-        {"property": "twitter:image"},
-    ):
-        tag = soup.find("meta", attrs=meta_attr)
-        if tag and tag.get("content"):
-            candidates.extend(_normalize_image_url(tag["content"].strip(), page_url))
+    scored_entries.sort(key=lambda item: item[0], reverse=True)
+    print(
+        f"Scored {len(scored_entries)} image candidates for {page_url} "
+        f"(keywords={keywords}): {scored_entries[:8]}"
+    )
 
-    if scope is not soup:
-        for img in soup.find_all("img"):
-            raw = _extract_img_candidate(img)
-            if raw:
-                candidates.extend(_normalize_image_url(raw, page_url))
+    for score, cand_url in scored_entries:
+        if _verify_image_url(cand_url):
+            print(f"Verified article image URL (score={score}): {cand_url}")
+            return cand_url
+        print(f"Candidate failed verification (score={score}): {cand_url}")
 
-    print(f"Image candidates ({len(candidates)}) for {page_url}: {candidates}")
-
-    seen: set[str] = set()
-    for cand in candidates:
-        if cand in seen:
-            continue
-        seen.add(cand)
-        if _is_skippable_image(cand):
-            print(f"Skipping image candidate: {cand}")
-            continue
-        print(f"Selected article image URL: {cand}")
-        return cand
-
-    print(f"No usable article image found for {page_url}")
+    print(f"No verified article image found for {page_url}")
     return None
 
 
@@ -350,7 +496,7 @@ def parse_article_page(url: str, html: str) -> NewsArticle:
                 if first_sentence:
                     break
 
-    image_url = _extract_article_image_url(soup, url)
+    image_url = _select_best_article_image_url(soup, url, headline, first_sentence)
 
     return NewsArticle(
         article_id=article_id,
