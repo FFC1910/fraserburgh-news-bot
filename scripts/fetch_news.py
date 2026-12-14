@@ -17,7 +17,9 @@ STATE_FILE = Path("state/posted_articles.json")
 
 HEADERS = {
     "User-Agent": (
-        "Mozilla/5.0 (compatible; FraserburghFCNewsBot/1.0; +https://thebroch.online)"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
     ),
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 }
@@ -42,6 +44,18 @@ ABBREVIATIONS = (
     "vs.",
     "u.k.",
     "u.s.",
+)
+
+SKIP_IMAGE_TOKENS = (
+    "crest",
+    "badge",
+    "logo",
+    "icon",
+    "favicon",
+    "sponsor",
+    "score",
+    "avatar",
+    "sprite",
 )
 
 
@@ -116,7 +130,11 @@ def discover_news_urls(index_html: str, limit: int = 10) -> list[str]:
             continue
 
         if re.search(r"/news/[^/?#]+(?:/[^/?#]+)?/?$", parsed.path):
-            clean_url = f"{parsed.scheme or 'https'}://{parsed.netloc or 'www.thebroch.online'}{parsed.path.rstrip('/')}"
+            clean_url = (
+                f"{parsed.scheme or 'https'}://"
+                f"{parsed.netloc or 'www.thebroch.online'}"
+                f"{parsed.path.rstrip('/')}"
+            )
             if clean_url not in seen:
                 seen.add(clean_url)
                 found.append(clean_url)
@@ -190,12 +208,74 @@ def extract_first_sentence(text: str, max_chars: int = 280) -> str:
     return cleaned
 
 
+def _is_skippable_image(url: str) -> bool:
+    low = url.lower()
+    if not low or low.startswith("data:") or low.endswith(".svg"):
+        return True
+    return any(tok in low for tok in SKIP_IMAGE_TOKENS)
+
+
+def _extract_img_candidate(img_tag: Any) -> str | None:
+    for attr in ("data-src", "data-lazy-src", "data-original", "src"):
+        val = (img_tag.get(attr) or "").strip()
+        if val and not val.startswith("data:"):
+            return val
+    srcset = (img_tag.get("srcset") or "").strip()
+    if srcset:
+        parts = [p.strip().split()[0] for p in srcset.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
+    return None
+
+
+def _extract_article_image_url(soup: BeautifulSoup, page_url: str) -> str | None:
+    candidates: list[str] = []
+
+    for meta_attr in (
+        {"property": "og:image"},
+        {"name": "twitter:image"},
+        {"property": "twitter:image"},
+    ):
+        tag = soup.find("meta", attrs=meta_attr)
+        if tag and tag.get("content"):
+            candidates.append(urljoin(page_url, tag["content"].strip()))
+
+    scope = soup.find("article") or soup.find("main") or soup
+    for img in scope.find_all("img"):
+        raw = _extract_img_candidate(img)
+        if raw:
+            candidates.append(urljoin(page_url, raw))
+
+    for el in scope.find_all(style=True):
+        style_val = el.get("style") or ""
+        for match in re.findall(
+            r"url\(\s*['\"]?([^'\")]+)['\"]?\s*\)",
+            style_val,
+            flags=re.I,
+        ):
+            candidates.append(urljoin(page_url, match.strip()))
+
+    if scope is not soup:
+        for img in soup.find_all("img"):
+            raw = _extract_img_candidate(img)
+            if raw:
+                candidates.append(urljoin(page_url, raw))
+
+    seen: set[str] = set()
+    for cand in candidates:
+        if cand in seen or _is_skippable_image(cand):
+            continue
+        seen.add(cand)
+        return cand
+
+    return None
+
+
 def parse_article_page(url: str, html: str) -> NewsArticle:
     soup = BeautifulSoup(html, "html.parser")
     article_id = extract_article_id(url)
     scope = soup.find("article") or soup.find("main") or soup
 
-    # Headline: check headings inside article/main first, ignoring generic site titles
     raw_headline = ""
     for tag in scope.find_all(["h1", "h2"]):
         candidate = _clean_text(tag.get_text(" ", strip=True))
@@ -220,11 +300,12 @@ def parse_article_page(url: str, html: str) -> NewsArticle:
 
     headline = _clean_article_headline(raw_headline, article_id)
 
-    # First sentence from article paragraphs; fallback to meta descriptions
     body_paragraphs: list[str] = []
     for p in scope.find_all("p"):
         txt = _clean_text(p.get_text(" ", strip=True))
-        if len(txt) >= 35 and not txt.lower().startswith(("read more", "share this", "cookie")):
+        if len(txt) >= 35 and not txt.lower().startswith(
+            ("read more", "share this", "cookie")
+        ):
             body_paragraphs.append(txt)
 
     first_sentence = extract_first_sentence(" ".join(body_paragraphs))
@@ -236,22 +317,7 @@ def parse_article_page(url: str, html: str) -> NewsArticle:
                 if first_sentence:
                     break
 
-    # Article image: prefer og:image, fallback to first article/main <img>
-    image_url: str | None = None
-    og_img = soup.find("meta", property="og:image")
-    if og_img and og_img.get("content"):
-        image_url = urljoin(url, og_img["content"].strip())
-
-    if not image_url:
-        for img in scope.find_all("img", src=True):
-            src = img["src"].strip()
-            if not src or src.startswith("data:"):
-                continue
-            lower_src = src.lower()
-            if any(skip in lower_src for skip in ("crest", "logo", "icon", "sponsor", "score")):
-                continue
-            image_url = urljoin(url, src)
-            break
+    image_url = _extract_article_image_url(soup, url)
 
     return NewsArticle(
         article_id=article_id,
@@ -283,9 +349,7 @@ def get_new_articles(
         final_url, html = fetch_html(url)
         article = parse_article_page(final_url, html)
         if not article_url_override and (
-            article.article_id in posted
-            or article.url in posted
-            or url in posted
+            article.article_id in posted or article.url in posted or url in posted
         ):
             continue
         articles.append(article)
