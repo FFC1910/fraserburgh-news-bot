@@ -77,18 +77,33 @@ def _download_image(url: str, timeout: int = 20) -> Image.Image | None:
 
 
 def _build_fallback_photo(w: int, h: int) -> Image.Image:
-    card = Image.new("RGBA", (w, h), (24, 26, 30, 255))
+    card = Image.new("RGBA", (w, h), (22, 24, 28, 255))
+
+    # Soft center glow behind the badge so it stands out cleanly
+    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    glow_draw = ImageDraw.Draw(glow)
+    glow_draw.ellipse(
+        (int(w * 0.12), int(h * 0.12), int(w * 0.88), int(h * 0.88)),
+        fill=(255, 255, 255, 22),
+    )
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=36))
+    card.alpha_composite(glow)
+
     if CREST_PATH.exists():
         try:
             crest = Image.open(CREST_PATH).convert("RGBA")
-            max_crest_w = int(w * 0.42)
-            max_crest_h = int(h * 0.42)
+            # Trim transparent padding if present so visual badge size is generous
+            bbox = crest.getbbox()
+            if bbox:
+                crest = crest.crop(bbox)
+            max_crest_w = int(w * 0.72)
+            max_crest_h = int(h * 0.72)
             crest.thumbnail((max_crest_w, max_crest_h), Image.Resampling.LANCZOS)
             cx = (w - crest.width) // 2
             cy = (h - crest.height) // 2
             card.alpha_composite(crest, dest=(cx, cy))
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"Failed to render crest fallback: {exc}")
     return card
 
 
