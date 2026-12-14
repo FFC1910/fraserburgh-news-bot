@@ -250,6 +250,7 @@ def get_new_articles(
     cutoff: date = MIN_PUBLISH_DATE,
     article_url_override: str | None = None,
     ignore_state: bool = False,
+    ignore_cutoff: bool = False,
 ) -> list[NewsArticle]:
     known_ids, known_urls = (
         (set(), set()) if ignore_state else load_posted_state(state_path)
@@ -258,7 +259,9 @@ def get_new_articles(
     if article_url_override and article_url_override.strip():
         override_url = article_url_override.strip().rstrip("/")
         final_url, article_html = fetch_html(override_url)
-        if should_skip_for_cutoff(article_html, url=final_url, cutoff=cutoff):
+        if not ignore_cutoff and should_skip_for_cutoff(
+            article_html, url=final_url, cutoff=cutoff
+        ):
             return []
         article = parse_article(final_url, html=article_html)
         return [article]
@@ -286,7 +289,9 @@ def get_new_articles(
             print(f"Failed to fetch article '{norm_url}': {exc}")
             continue
 
-        if should_skip_for_cutoff(article_html, url=final_url, cutoff=cutoff):
+        if not ignore_cutoff and should_skip_for_cutoff(
+            article_html, url=final_url, cutoff=cutoff
+        ):
             continue
 
         article = parse_article(final_url, html=article_html)
