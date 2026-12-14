@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -228,23 +228,40 @@ def _extract_img_candidate(img_tag: Any) -> str | None:
     return None
 
 
-def _extract_article_image_url(soup: BeautifulSoup, page_url: str) -> str | None:
+def _normalize_image_url(raw_src: str, page_url: str) -> list[str]:
+    cleaned = (raw_src or "").strip().replace("\\", "/")
+    if not cleaned or cleaned.startswith("data:"):
+        return []
+
+    encoded = quote(cleaned, safe=":/?#[]@!$&'()*+,;=-._~%")
     candidates: list[str] = []
 
-    for meta_attr in (
-        {"property": "og:image"},
-        {"name": "twitter:image"},
-        {"property": "twitter:image"},
-    ):
-        tag = soup.find("meta", attrs=meta_attr)
-        if tag and tag.get("content"):
-            candidates.append(urljoin(page_url, tag["content"].strip()))
+    if re.match(r"^https?://", encoded, flags=re.I):
+        candidates.append(encoded)
+    elif encoded.startswith("/"):
+        candidates.append(urljoin(f"{BASE_URL}/", encoded.lstrip("/")))
+    else:
+        candidates.append(urljoin(page_url.rstrip("/") + "/", encoded))
+        root_cand = urljoin(f"{BASE_URL}/", encoded)
+        if root_cand not in candidates:
+            candidates.append(root_cand)
 
+    return candidates
+
+
+def _extract_article_image_url(soup: BeautifulSoup, page_url: str) -> str | None:
+    candidates: list[str] = []
     scope = soup.find("article") or soup.find("main") or soup
+
+    for fig in scope.select("figure.ArticleLeftImage img, .FlexOne figure img, figure img"):
+        raw = _extract_img_candidate(fig)
+        if raw:
+            candidates.extend(_normalize_image_url(raw, page_url))
+
     for img in scope.find_all("img"):
         raw = _extract_img_candidate(img)
         if raw:
-            candidates.append(urljoin(page_url, raw))
+            candidates.extend(_normalize_image_url(raw, page_url))
 
     for el in scope.find_all(style=True):
         style_val = el.get("style") or ""
@@ -253,13 +270,22 @@ def _extract_article_image_url(soup: BeautifulSoup, page_url: str) -> str | None
             style_val,
             flags=re.I,
         ):
-            candidates.append(urljoin(page_url, match.strip()))
+            candidates.extend(_normalize_image_url(match.strip(), page_url))
+
+    for meta_attr in (
+        {"property": "og:image"},
+        {"name": "twitter:image"},
+        {"property": "twitter:image"},
+    ):
+        tag = soup.find("meta", attrs=meta_attr)
+        if tag and tag.get("content"):
+            candidates.extend(_normalize_image_url(tag["content"].strip(), page_url))
 
     if scope is not soup:
         for img in soup.find_all("img"):
             raw = _extract_img_candidate(img)
             if raw:
-                candidates.append(urljoin(page_url, raw))
+                candidates.extend(_normalize_image_url(raw, page_url))
 
     seen: set[str] = set()
     for cand in candidates:
