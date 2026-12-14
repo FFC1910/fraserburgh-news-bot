@@ -4,7 +4,7 @@ import io
 import os
 import re
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 import requests
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
@@ -27,24 +27,9 @@ HEADLINE_MAX_FONT = 64
 HEADLINE_SINGLE_LINE_MIN_FONT = 38
 HEADLINE_MIN_FONT = 32
 
-# Thresholds for detecting pre-made graphics suitable for Facebook & Instagram
-SOCIAL_MIN_WIDTH = 400
-SOCIAL_MIN_HEIGHT = 400
-SOCIAL_MIN_ASPECT = 0.50
-SOCIAL_MAX_ASPECT = 2.00
-
-PREMADE_GRAPHIC_TOKENS = (
-    "fig_500",
-    "fig 500",
-    "poster",
-    "graphic",
-    "flyer",
-    "banner",
-    "announce",
-    "lineup",
-    "result",
-    "fixture",
-)
+# Size & aspect thresholds for Instagram-suitable graphics (4:5 portrait or 1:1 square)
+MIN_POSTER_WIDTH = 1000
+MIN_POSTER_HEIGHT = 1000
 
 HEADERS = {
     "User-Agent": (
@@ -57,25 +42,15 @@ HEADERS = {
 }
 
 
-def _is_premade_graphic(photo: Image.Image, source_url: str | None = None) -> bool:
-    """Return True only when the image looks like a finished poster/graphic rather than a photo/cutout."""
+def is_instagram_ready_graphic(photo: Image.Image) -> bool:
+    """Return True if dimensions and aspect match an Instagram-suitable graphic (4:5 or 1:1)."""
     width, height = photo.size
-    if width < SOCIAL_MIN_WIDTH or height < SOCIAL_MIN_HEIGHT:
+    if width < MIN_POSTER_WIDTH or height < MIN_POSTER_HEIGHT or height <= 0:
         return False
     aspect = width / height
-    if not (SOCIAL_MIN_ASPECT <= aspect <= SOCIAL_MAX_ASPECT):
-        return False
-
-    low_url = unquote((source_url or "")).lower()
-    if any(tok in low_url for tok in PREMADE_GRAPHIC_TOKENS):
-        return True
-
-    return False
-
-
-def is_instagram_ready_graphic(photo: Image.Image, source_url: str | None = None) -> bool:
-    """Return True only if the image is already a finished social graphic."""
-    return _is_premade_graphic(photo, source_url=source_url)
+    is_4_5 = 0.75 <= aspect <= 0.85
+    is_1_1 = 0.95 <= aspect <= 1.05
+    return is_4_5 or is_1_1
 
 
 def _clean_headline(text: str) -> str:
@@ -370,7 +345,7 @@ def generate_news_graphic(
 
     if photo is not None:
         aspect = photo.width / photo.height if photo.height else 0.0
-        ready = is_instagram_ready_graphic(photo, source_url=image_url)
+        ready = is_instagram_ready_graphic(photo)
         print(
             f"Graphic check: size={photo.width}x{photo.height}, "
             f"aspect={aspect:.3f}, suitable_for_social={ready}"
