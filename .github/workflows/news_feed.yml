@@ -1,71 +1,47 @@
 name: News Feed Bot
 
 xxxon:
-  schedule:
-    # Check every 30 minutes between 07:00 and 22:00 UTC
-    - cron: "*/30 7-22 * * *"
+  # schedule:
+  #   # Check every 30 minutes between 07:00 and 22:00 UTC
+  #   - cron: "*/30 7-22 * * *"
   workflow_dispatch:
     inputs:
-      dry_run:
-        description: "Generate graphic and preview caption without posting or updating state"
+      seed_existing:
+        description: "Seed existing website articles into state/posted_articles.json"
         type: boolean
         default: true
-      article_url:
-        description: "Optional specific article URL to test (e.g., https://thebroch.online/news/1002)"
-        type: string
-        default: ""
 
 permissions:
   contents: write
 
 jobs:
-  run-news-bot:
+  run-bot:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-          cache: "pip"
+          python-version: "3.11"
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+        run: pip install -r requirements.txt
 
-      - name: Run news feed bot
+      - name: Seed existing articles
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.seed_existing }}
         env:
-          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'true' || 'false' }}
-          ARTICLE_URL: ${{ github.event.inputs.article_url || '' }}
-          META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
-          IG_USER_ID: ${{ secrets.IG_USER_ID }}
-          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          R2_PUBLIC_BASE_URL: ${{ secrets.R2_PUBLIC_BASE_URL }}
-        run: |
-          python scripts/publish_news.py
+          PYTHONPATH: scripts
+        run: python scripts/seed_posted_articles.py
 
-      - name: Upload preview graphics on workflow dispatch
-        if: always() && github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
-        with:
-          name: news-bot-preview
-          path: output/
-          if-no-files-found: ignore
-
-      - name: Commit updated posted_articles.json
-        if: success() && (github.event_name == 'schedule' || inputs.dry_run == false)
+      - name: Commit seeded state
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.seed_existing }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add state/posted_articles.json
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: record published news article"
-            git push
-          fi
+          git diff --staged --quiet || git commit -m "Seed existing posted articles"
+          git push
