@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -142,22 +142,39 @@ def discover_news_urls(html: str, limit: int = 20) -> list[str]:
     return urls
 
 
+def _derive_headline_from_slug(page_url: str, fallback_title: str = "") -> str:
+    path = urlparse(page_url).path.rstrip("/")
+    parts = [p for p in path.split("/") if p]
+    if len(parts) >= 3 and parts[0].lower() == "news":
+        slug = re.sub(r"[-_]+", " ", parts[-1]).strip()
+        if slug and not slug.isdigit():
+            return slug.title()
+    return fallback_title or "Club News"
+
+
 def _extract_headline_and_summary(
-    soup: BeautifulSoup, fallback_title: str = ""
+    soup: BeautifulSoup, fallback_title: str = "", page_url: str = ""
 ) -> tuple[str, str]:
     headline = ""
     container = soup.select_one("#ListPageContent") or soup
 
-    for selector in ("h1", "h2", ".panel-heading", ".article-title", "title"):
-        el = container.select_one(selector) or soup.select_one(selector)
+    for selector in (
+        ".headertitle",
+        "h1",
+        "h2",
+        "h3",
+        ".panel-heading",
+        ".article-title",
+    ):
+        el = container.select_one(selector)
         if el:
             txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
-            if txt and txt.lower() not in {"news", "home > news"}:
+            if txt and txt.lower() not in {"news", "home > news", "the broch online"}:
                 headline = txt
                 break
 
     if not headline:
-        headline = fallback_title or "Club News"
+        headline = _derive_headline_from_slug(page_url, fallback_title=fallback_title)
 
     paragraphs: list[str] = []
     for p in container.find_all("p"):
@@ -176,6 +193,22 @@ def _extract_headline_and_summary(
     return headline, summary
 
 
+def _resolve_image_url(src: str, page_url: str) -> str:
+    cleaned = src.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme in {"http", "https"}:
+        base_resolved = cleaned
+    elif cleaned.startswith("/"):
+        base_resolved = urljoin(f"{BASE_URL}/", cleaned)
+    else:
+        # Site assets like "img/thebroch/..." live under the site root, not /news/<id>/
+        base_resolved = urljoin(f"{BASE_URL}/", cleaned.lstrip("/"))
+
+    parts = urlparse(base_resolved)
+    encoded_path = quote(parts.path, safe="/%")
+    return parts._replace(path=encoded_path).geturl()
+
+
 def _extract_candidate_image(soup: BeautifulSoup, page_url: str) -> str | None:
     container = (
         soup.select_one("#ListPageContent .panel-body")
@@ -192,7 +225,7 @@ def _extract_candidate_image(soup: BeautifulSoup, page_url: str) -> str | None:
             for skip in ("teamexpertsmall", "statcounter", "pixel", "spacer")
         ):
             continue
-        return urljoin(page_url, src)
+        return _resolve_image_url(src, page_url)
     return None
 
 
@@ -205,7 +238,9 @@ def parse_article(url: str, html: str | None = None) -> NewsArticle:
     soup = BeautifulSoup(page_html, "html.parser")
     article_id = extract_article_id(final_url)
     published_date = extract_article_date(page_html)
-    headline, summary = _extract_headline_and_summary(soup, fallback_title=article_id)
+    headline, summary = _extract_headline_and_summary(
+        soup, fallback_title=article_id, page_url=final_url
+    )
     image_url = _extract_candidate_image(soup, final_url)
 
     return NewsArticle(
