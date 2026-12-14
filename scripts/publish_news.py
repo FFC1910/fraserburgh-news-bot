@@ -20,21 +20,18 @@ GRAPH_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 
 
 def build_caption(article: NewsArticle) -> str:
-    """Brief summary caption with zero hashtags and no link in the main body."""
+    """Headline + first sentence from the news item, with zero hashtags and no link in body."""
     headline = re.sub(r"\s+", " ", (article.headline or "")).strip()
-    summary = re.sub(r"\s+", " ", (article.summary or "")).strip()
+    first_sentence = re.sub(r"\s+", " ", (article.summary or "")).strip()
 
-    # Strip any URLs if an article summary accidentally includes one
-    summary = re.sub(r"https?://\S+", "", summary).strip()
+    first_sentence = re.sub(r"https?://\S+", "", first_sentence).strip()
+    first_sentence = re.sub(r"#\S+", "", first_sentence).strip()
+    first_sentence = re.sub(r"\s+", " ", first_sentence).strip()
 
-    if summary and summary.lower() != headline.lower():
-        if len(summary) > 320:
-            summary = summary[:317].rsplit(" ", 1)[0].strip() + "…"
-        caption = f"{headline}\n\n{summary}"
-    else:
-        caption = headline
+    if first_sentence and first_sentence.lower() != headline.lower():
+        return f"{headline}\n\n{first_sentence}".strip()
 
-    return caption.strip()
+    return headline.strip()
 
 
 def upload_to_r2(local_path: Path, object_key: str) -> str:
@@ -68,7 +65,6 @@ def publish_to_instagram(
     caption: str,
     article_url: str,
 ) -> str:
-    # Step 1: Create media container
     create_resp = requests.post(
         f"{GRAPH_BASE_URL}/{ig_user_id}/media",
         data={
@@ -81,7 +77,6 @@ def publish_to_instagram(
     create_resp.raise_for_status()
     creation_id = create_resp.json()["id"]
 
-    # Step 2: Poll container status briefly until ready
     for _ in range(10):
         status_resp = requests.get(
             f"{GRAPH_BASE_URL}/{creation_id}",
@@ -96,7 +91,6 @@ def publish_to_instagram(
             raise RuntimeError(f"Instagram media container failed: {status_resp.text}")
         time.sleep(2)
 
-    # Step 3: Publish media container
     pub_resp = requests.post(
         f"{GRAPH_BASE_URL}/{ig_user_id}/media_publish",
         data={
@@ -108,12 +102,10 @@ def publish_to_instagram(
     pub_resp.raise_for_status()
     ig_media_id = pub_resp.json()["id"]
 
-    # Step 4: Post article link as the first comment
-    comment_text = f"Read more: {article_url}"
     comment_resp = requests.post(
         f"{GRAPH_BASE_URL}/{ig_media_id}/comments",
         data={
-            "message": comment_text,
+            "message": f"Read more: {article_url}",
             "access_token": access_token,
         },
         timeout=30,
@@ -208,7 +200,6 @@ def main() -> None:
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Process one article per run so feed cadence stays natural
     article = articles[0]
     safe_id = re.sub(r"[^A-Za-z0-9_-]+", "_", article.article_id)
     local_graphic = OUTPUT_DIR / f"news_{safe_id}.png"
