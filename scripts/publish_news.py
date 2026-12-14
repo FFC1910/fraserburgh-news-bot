@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import datetime as dt
+import hashlib
+import hmac
 import importlib
 import json
 import os
@@ -77,8 +80,9 @@ def _record_posted_article(
     article_id: str | None,
     article_url: str | None,
     headline: str | None = None,
-    ig_media_id: str | None = None,
     fb_post_id: str | None = None,
+    ig_media_id: str | None = None,
+    hosted_image_url: str | None = None,
 ) -> None:
     if _already_posted(state, article_id, article_url):
         return
@@ -87,8 +91,9 @@ def _record_posted_article(
             "id": str(article_id or ""),
             "url": str(article_url or ""),
             "headline": str(headline or ""),
-            "ig_media_id": ig_media_id,
             "fb_post_id": fb_post_id,
+            "ig_media_id": ig_media_id,
+            "hosted_image_url": hosted_image_url,
         }
     )
 
@@ -113,6 +118,112 @@ def build_caption(headline: str, summary: str) -> str:
     return caption
 
 
+def _sign_s3_v4(
+    method: str,
+    host: str,
+    canonical_uri: str,
+    payload: bytes,
+    access_key: str,
+    secret_key: str,
+    region: str = "auto",
+    service: str = "s3",
+) -> dict[str, str]:
+    now = dt.datetime.now(dt.timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(payload).hexdigest()
+
+    canonical_headers = (
+        f"host:{host}\n"
+        f"x-amz-content-sha256:{payload_hash}\n"
+        f"x-amz-date:{amz_date}\n"
+    )
+    signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    canonical_request = (
+        f"{method}\n"
+        f"{canonical_uri}\n"
+        f"\n"
+        f"{canonical_headers}\n"
+        f"{signed_headers}\n"
+        f"{payload_hash}"
+    )
+
+    credential_scope = f"{date_stamp}/{region}/{service}/aws4_request"
+    string_to_sign = (
+        f"AWS4-HMAC-SHA256\n"
+        f"{amz_date}\n"
+        f"{credential_scope}\n"
+        f"{hashlib.sha256(canonical_request.encode('utf-8')).hexdigest()}"
+    )
+
+    def _hmac(key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+    k_date = _hmac(f"AWS4{secret_key}".encode("utf-8"), date_stamp)
+    k_region = _hmac(k_date, region)
+    k_service = _hmac(k_region, service)
+    k_signing = _hmac(k_service, "aws4_request")
+    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    authorization = (
+        f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, "
+        f"SignedHeaders={signed_headers}, Signature={signature}"
+    )
+    return {
+        "Authorization": authorization,
+        "x-amz-date": amz_date,
+        "x-amz-content-sha256": payload_hash,
+        "Content-Type": "image/png",
+    }
+
+
+def _upload_to_r2(image_path: Path, object_key: str, dry_run: bool) -> str:
+    public_base = (os.getenv("R2_PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    account_id = (os.getenv("R2_ACCOUNT_ID") or "").strip()
+    bucket = (os.getenv("R2_BUCKET_NAME") or "").strip()
+    access_key = (os.getenv("R2_ACCESS_KEY_ID") or "").strip()
+    secret_key = (os.getenv("R2_SECRET_ACCESS_KEY") or "").strip()
+
+    public_url = f"{public_base}/{object_key}" if public_base else ""
+
+    if dry_run:
+        print(f"DRY_RUN enabled: skipping R2 upload for {object_key} (target URL: {public_url or '<R2_PUBLIC_BASE_URL>/' + object_key})")
+        return public_url
+
+    missing = [
+        name
+        for name, val in (
+            ("R2_ACCOUNT_ID", account_id),
+            ("R2_BUCKET_NAME", bucket),
+            ("R2_ACCESS_KEY_ID", access_key),
+            ("R2_SECRET_ACCESS_KEY", secret_key),
+            ("R2_PUBLIC_BASE_URL", public_base),
+        )
+        if not val
+    ]
+    if missing:
+        raise RuntimeError(f"Missing R2 secrets for live upload: {', '.join(missing)}")
+
+    payload = image_path.read_bytes()
+    host = f"{account_id}.r2.cloudflarestorage.com"
+    canonical_uri = f"/{bucket}/{object_key}"
+    endpoint = f"https://{host}{canonical_uri}"
+
+    headers = _sign_s3_v4(
+        method="PUT",
+        host=host,
+        canonical_uri=canonical_uri,
+        payload=payload,
+        access_key=access_key,
+        secret_key=secret_key,
+    )
+
+    resp = requests.put(endpoint, data=payload, headers=headers, timeout=30)
+    resp.raise_for_status()
+    print(f"Uploaded graphic to R2: {public_url}")
+    return public_url
+
+
 def _publish_to_facebook(
     image_path: Path,
     caption: str,
@@ -124,10 +235,12 @@ def _publish_to_facebook(
         print("DRY_RUN enabled: skipping Facebook post and first comment.")
         return None
 
-    page_id = (os.getenv("FB_PAGE_ID") or "").strip()
-    access_token = (os.getenv("FB_PAGE_ACCESS_TOKEN") or "").strip()
+    page_id = (os.getenv("FACEBOOK_PAGE_ID") or os.getenv("FB_PAGE_ID") or "").strip()
+    access_token = (
+        os.getenv("META_ACCESS_TOKEN") or os.getenv("FB_PAGE_ACCESS_TOKEN") or ""
+    ).strip()
     if not page_id or not access_token:
-        raise RuntimeError("Missing FB_PAGE_ID or FB_PAGE_ACCESS_TOKEN for live Facebook publish.")
+        raise RuntimeError("Missing FACEBOOK_PAGE_ID or META_ACCESS_TOKEN for live Facebook publish.")
 
     with image_path.open("rb") as fh:
         photo_resp = requests.post(
@@ -161,33 +274,33 @@ def _publish_to_facebook(
 
 
 def _publish_to_instagram(
+    hosted_image_url: str,
     caption: str,
-    public_image_url: str | None,
     dry_run: bool,
 ) -> str | None:
-    print(f"Instagram image URL: {public_image_url}")
+    print(f"Instagram graphic URL: {hosted_image_url}")
     if dry_run:
         print("DRY_RUN enabled: skipping Instagram publish.")
         return None
 
     ig_user_id = (os.getenv("IG_USER_ID") or "").strip()
-    ig_access_token = (
-        os.getenv("IG_ACCESS_TOKEN") or os.getenv("FB_PAGE_ACCESS_TOKEN") or ""
+    access_token = (
+        os.getenv("META_ACCESS_TOKEN") or os.getenv("IG_ACCESS_TOKEN") or ""
     ).strip()
 
-    if not ig_user_id or not ig_access_token:
-        raise RuntimeError("Missing IG_USER_ID or IG_ACCESS_TOKEN for live Instagram publish.")
-    if not public_image_url or not public_image_url.startswith(("http://", "https://")):
+    if not ig_user_id or not access_token:
+        raise RuntimeError("Missing IG_USER_ID or META_ACCESS_TOKEN for live Instagram publish.")
+    if not hosted_image_url or not hosted_image_url.startswith(("http://", "https://")):
         raise RuntimeError(
-            f"Instagram Graph API requires a public HTTP(S) image URL; got: {public_image_url}"
+            f"Instagram Graph API requires a public HTTP(S) graphic URL; got: {hosted_image_url}"
         )
 
     create_resp = requests.post(
         f"{GRAPH_API_BASE}/{ig_user_id}/media",
         data={
-            "image_url": public_image_url,
+            "image_url": hosted_image_url,
             "caption": caption,
-            "access_token": ig_access_token,
+            "access_token": access_token,
         },
         timeout=30,
     )
@@ -196,11 +309,10 @@ def _publish_to_instagram(
     if not creation_id:
         raise RuntimeError(f"Unexpected Instagram media container response: {create_resp.text}")
 
-    # Poll briefly until container is ready if needed
-    for _ in range(5):
+    for _ in range(6):
         status_resp = requests.get(
             f"{GRAPH_API_BASE}/{creation_id}",
-            params={"fields": "status_code", "access_token": ig_access_token},
+            params={"fields": "status_code", "access_token": access_token},
             timeout=15,
         )
         if status_resp.ok:
@@ -215,7 +327,7 @@ def _publish_to_instagram(
         f"{GRAPH_API_BASE}/{ig_user_id}/media_publish",
         data={
             "creation_id": creation_id,
-            "access_token": ig_access_token,
+            "access_token": access_token,
         },
         timeout=30,
     )
@@ -417,17 +529,26 @@ def main() -> None:
         image_url = item.get("image_url")
 
         graphic_path = _output_path_for_article(item)
-        generated = generate_news_graphic(
-            headline=headline,
-            image_url=image_url,
-            output_path=graphic_path,
+        generated = Path(
+            generate_news_graphic(
+                headline=headline,
+                image_url=image_url,
+                output_path=graphic_path,
+            )
         )
 
         caption = build_caption(headline=headline, summary=summary)
+        object_key = f"news/{generated.name}"
+        hosted_image_url = _upload_to_r2(
+            image_path=generated,
+            object_key=object_key,
+            dry_run=dry_run,
+        )
 
         print(f"Prepared article: id={article_id} url={article_url}")
         print(f"Headline: {headline}")
         print(f"Image URL: {image_url}")
+        print(f"Hosted graphic URL: {hosted_image_url}")
         if published_date:
             print(f"Published date: {published_date}")
         print(f"Graphic path: {generated}")
@@ -435,14 +556,14 @@ def main() -> None:
         print(caption)
 
         fb_post_id = _publish_to_facebook(
-            image_path=Path(generated),
+            image_path=generated,
             caption=caption,
             article_url=article_url,
             dry_run=dry_run,
         )
         ig_media_id = _publish_to_instagram(
+            hosted_image_url=hosted_image_url,
             caption=caption,
-            public_image_url=str(image_url) if image_url else None,
             dry_run=dry_run,
         )
 
@@ -452,8 +573,9 @@ def main() -> None:
                 article_id=article_id,
                 article_url=article_url,
                 headline=headline,
-                ig_media_id=ig_media_id,
                 fb_post_id=fb_post_id,
+                ig_media_id=ig_media_id,
+                hosted_image_url=hosted_image_url,
             )
             state_changed = True
         else:
