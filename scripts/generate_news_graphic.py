@@ -28,10 +28,10 @@ HEADLINE_SINGLE_LINE_MIN_FONT = 38
 HEADLINE_MIN_FONT = 32
 
 # Thresholds for detecting pre-made graphics suitable for Facebook & Instagram
-SOCIAL_MIN_WIDTH = 500
-SOCIAL_MIN_HEIGHT = 500
-SOCIAL_MIN_ASPECT = 0.55
-SOCIAL_MAX_ASPECT = 1.50
+SOCIAL_MIN_WIDTH = 400
+SOCIAL_MIN_HEIGHT = 400
+SOCIAL_MIN_ASPECT = 0.50
+SOCIAL_MAX_ASPECT = 2.00
 
 HEADERS = {
     "User-Agent": (
@@ -343,13 +343,20 @@ def generate_news_graphic(
 
     photo = _download_image(image_url) if image_url else None
 
-    if photo is not None and is_instagram_ready_graphic(photo):
+    if photo is not None:
+        aspect = photo.width / photo.height if photo.height else 0.0
+        ready = is_instagram_ready_graphic(photo)
         print(
-            f"Using existing suitable graphic directly "
-            f"({photo.width}x{photo.height}), skipping news_frame.png"
+            f"Graphic check: size={photo.width}x{photo.height}, "
+            f"aspect={aspect:.3f}, suitable_for_social={ready}"
         )
-        photo.save(target_path, format="PNG", optimize=True)
-        return target_path
+        if ready:
+            print(
+                f"Using existing suitable graphic directly "
+                f"({photo.width}x{photo.height}), skipping news_frame.png"
+            )
+            photo.save(target_path, format="PNG", optimize=True)
+            return target_path
 
     if not FRAME_PATH.exists():
         raise FileNotFoundError(f"Missing template frame: {FRAME_PATH}")
