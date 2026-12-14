@@ -44,8 +44,34 @@ HEADERS = {
 }
 
 
+def _looks_like_cutout(photo: Image.Image) -> bool:
+    """Detect player cutouts sitting on a solid/near-black studio backdrop."""
+    sample = photo.convert("RGB").resize((120, 150), Image.Resampling.BILINEAR)
+    pixels = list(sample.getdata())
+    w, h = sample.size
+
+    border_dark = 0
+    border_total = 0
+    for y in range(h):
+        for x in range(w):
+            if x < 8 or x >= w - 8 or y < 8:
+                r, g, b = pixels[y * w + x]
+                border_total += 1
+                if r <= 18 and g <= 18 and b <= 18:
+                    border_dark += 1
+
+    near_black_total = sum(1 for r, g, b in pixels if r <= 14 and g <= 14 and b <= 14)
+    border_ratio = (border_dark / border_total) if border_total else 0.0
+    overall_ratio = (near_black_total / len(pixels)) if pixels else 0.0
+
+    # Cutout portraits typically have very dark/black borders and a large dark background area
+    return border_ratio >= 0.85 and overall_ratio >= 0.45
+
+
 def is_instagram_ready_graphic(photo: Image.Image) -> bool:
-    """Return True if the image is already in a suitable size & format for FB/IG."""
+    """Return True if the image is a finished social graphic (not a raw cutout)."""
+    if _looks_like_cutout(photo):
+        return False
     width, height = photo.size
     if width < SOCIAL_MIN_WIDTH or height < SOCIAL_MIN_HEIGHT:
         return False
@@ -345,10 +371,11 @@ def generate_news_graphic(
 
     if photo is not None:
         aspect = photo.width / photo.height if photo.height else 0.0
+        cutout = _looks_like_cutout(photo)
         ready = is_instagram_ready_graphic(photo)
         print(
             f"Graphic check: size={photo.width}x{photo.height}, "
-            f"aspect={aspect:.3f}, suitable_for_social={ready}"
+            f"aspect={aspect:.3f}, cutout={cutout}, suitable_for_social={ready}"
         )
         if ready:
             print(
