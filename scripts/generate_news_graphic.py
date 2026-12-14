@@ -27,10 +27,10 @@ HEADLINE_MAX_FONT = 64
 HEADLINE_SINGLE_LINE_MIN_FONT = 38
 HEADLINE_MIN_FONT = 32
 
-# Thresholds for detecting pre-made Instagram-ready graphics (e.g. 4:5 or 1:1)
-IG_MIN_WIDTH = 800
-IG_MIN_ASPECT = 0.75
-IG_MAX_ASPECT = 1.05
+# Thresholds for detecting pre-made social-ready graphics (e.g. 4:5, 1:1, or portrait posters)
+IG_MIN_WIDTH = 500
+IG_MIN_ASPECT = 0.65
+IG_MAX_ASPECT = 1.25
 
 HEADERS = {
     "User-Agent": (
@@ -44,7 +44,7 @@ HEADERS = {
 
 
 def is_instagram_ready_graphic(photo: Image.Image) -> bool:
-    """Return True if the image is already sized like a finished 4:5 or 1:1 social graphic."""
+    """Return True if the image is already sized like a finished social graphic."""
     width, height = photo.size
     if width < IG_MIN_WIDTH or height <= 0:
         return False
@@ -84,7 +84,11 @@ def _download_image(url: str, timeout: int = 20) -> Image.Image | None:
         img = Image.open(io.BytesIO(resp.content))
         img = ImageOps.exif_transpose(img)
         rgb = img.convert("RGB")
-        print(f"Downloaded image successfully: {rgb.width}x{rgb.height}")
+        aspect = rgb.width / rgb.height if rgb.height else 0.0
+        print(
+            f"Downloaded image successfully: {rgb.width}x{rgb.height} "
+            f"(aspect={aspect:.3f})"
+        )
         return rgb
     except Exception as exc:
         print(f"Failed to download image '{safe_url}': {exc}")
